@@ -7,34 +7,25 @@
 在 Linux GPU 服务器激活已安装仓库依赖的环境，从仓库根目录执行。VAE 必须使用非预量化 FP8 的权重；本入口关闭 CUTLASS/DeepGEMM FP8 路径，不依赖其 FP8 内核。实际 FP16 兼容性、显存与速度必须在目标 GPU 上验证，失败时不会自动切换精度或分辨率。
 
 ```bash
-export DIT_WEIGHT=/path/to/DiT/distilled_int8/diffusion_pytorch_model_ema_0_995_int8.safetensors
-export VAE_WEIGHT=/path/to/VAE/PixelUMM_FT/diffusion_pytorch_model.safetensors
-export SESSION_GPU=0
-export SESSION_OUTPUT=outputs/session_trial_01
-bash scripts/inference/run_single_gpu_session.sh
+export SESSION_MODE=profile
+
+bash scripts/inference/run_single_gpu_session.sh configs/experiment/single_gpu_session.yaml \
+  dit_weight=/path/to/DiT/distilled_int8/diffusion_pytorch_model_ema_0_995_int8.safetensors \
+  model.vae.checkpoint=/path/to/VAE/PixelUMM_FT/diffusion_pytorch_model.safetensors \
+  model.text_encoder.model_name=/path/to/Qwen2.5-VL-7B-Instruct \
+  inference.prompt=scripts/inference/examples/session_three_turns.json \
+  inference.save_path=./outputs/session_profile_01
 ```
 
-默认 `compare` 会依次启动三个新进程，分别运行 `off`、`timing`、`profile`，因此生成三遍完整会话。每遍的输出和计时独立。输出目录必须不存在，避免混入上次的结果。仅运行一遍或换输入可使用以下设置；其他 `key=value` 参数直接传入 Hydra，文本编码器本地路径也可以覆盖。
+新命令默认使用 `off`，只运行一遍。用 `SESSION_MODE=timing` 记录模块耗时，`profile` 同时采集原生 trace，`timeline` 用于观察 GPU 调度。只有 `compare` 会依次运行 off、timing、profile 三遍。每次启动使用新的输出目录。使用默认 Qwen 模型时可省略文本编码器路径。脚本沿用 CUDA_VISIBLE_DEVICES，在可见设备中使用第一张卡。
 
-```bash
-export SESSION_MODE=profile  # off / timing / profile / compare
-export SESSION_INPUT=/path/to/session.json
-export SESSION_OUTPUT=outputs/session_profile_01
-bash scripts/inference/run_single_gpu_session.sh \
-  --profile-turns 1,2,3 \
-  model.text_encoder.model_name=/path/to/Qwen2.5-VL-7B-Instruct
-```
+启动脚本接受上面的会话预设，也可以省略预设路径。它复用官方单卡离线参数名，但本会话使用非 FP8 的 PixelUMM 权重。命令行路径优先于旧环境变量。旧版只通过 DIT_WEIGHT、VAE_WEIGHT 指定权重且不传预设时，仍默认运行 compare。
 
 默认 trace 记录前三轮（编号从 1 开始）、算子形状及 PyTorch 内存事件；`--no-profile-memory` 关闭内存事件，`--profile-stack` 开启 Python 栈。未选中的 profile 轮次仍进行阶段计时。原有 `HY_PROFILE_*` DiT 窗口不会在此入口安装，不会与整轮 profiler 嵌套。原有离线入口的行为保持不变。
 
 ## 区分搬运、FlexAttention 和 GPU 等待
 
-先用下列两次独立运行定位瓶颈。两次使用相同输入和权重，分别选择尚不存在的目录。默认 compare 仍只跑 off、timing、profile 三遍。
-
-```bash
-SESSION_MODE=timing SESSION_OUTPUT=outputs/wait_01 bash scripts/inference/run_single_gpu_session.sh
-SESSION_MODE=timeline SESSION_OUTPUT=outputs/trace_01 bash scripts/inference/run_single_gpu_session.sh --profile-turns 2,3 --no-profile-memory
-```
+沿用上面的启动命令，分别设置 `export SESSION_MODE=timing` 和 `export SESSION_MODE=timeline`，两次使用相同输入和权重，分别指定不同的 `inference.save_path`。第二次可在命令末尾追加 `--profile-turns 2,3 --no-profile-memory`，只采集后两轮时间线。
 
 先看 timing 的 report.md 和 report.json 中的 group_seconds。input_preparation 表示逐轮 JSON 整理，一次性文件读取在轮外。tokenization 单列分词，qwen 记录文本编码。model_and_kv_transfers 汇总显式标记的模型及缓存上下卡阶段，包含 CPU 调用和等待，不能代表纯 PCIe 传输。flex_attention_call 覆盖原生 range_attention 内的 compiled_flex 调用，包含可能的编译时间，不包括掩码准备，其他后端不会自动算入。dit_and_cache_except_flex 汇总其余已标记 DiT 和缓存工作。stage_seconds 保留原始细项。优先检查没有编译的后续轮，剩余项很大时不能直接判定模块瓶颈。
 
