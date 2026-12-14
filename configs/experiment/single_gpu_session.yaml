@@ -1,0 +1,26 @@
+# @package _global_
+defaults:
+  - /experiment/single_gpu_low_mem_inference
+  - _self_
+
+name: single_gpu_session
+parallelism:
+  sp_size: 1
+  tp_size: 1
+  shard_text_encoder: false
+  text_encoder_cpu_offload: true
+  dit_cpu_offload: true
+  dit_cpu_offload_for_decode: false
+model:
+  vae:
+    vae_precision: fp16
+    cutlass_fp8: false
+    deepgemm_fp8: false
+    cpu_offload: true
+    parallel_mode: none
+    stable_prefix_streaming: false
+inference:
+  rollout_type: seg_ar
+  inference_mode: false
+  seg_ar_segment_vae_decode: false
+  profile_memory: false

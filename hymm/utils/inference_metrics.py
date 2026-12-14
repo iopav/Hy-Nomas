@@ -9,6 +9,17 @@ import time
 import torch
 
 _ACTIVE = ContextVar("inference_metrics", default=None)
+_STAGE_OBSERVER = ContextVar("inference_stage_observer", default=None)
+
+
+@contextmanager
+def observe_stages(observer):
+    """Attach an opt-in session recorder without changing legacy metrics."""
+    token = _STAGE_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _STAGE_OBSERVER.reset(token)
 
 
 def tensor_storage_bytes(module):
@@ -138,6 +149,11 @@ class InferenceMetrics:
 
 @contextmanager
 def stage(name):
+    observer = _STAGE_OBSERVER.get()
+    if observer is not None:
+        with observer.stage(name):
+            yield
+        return
     recorder = _ACTIVE.get()
     if recorder is None:
         yield

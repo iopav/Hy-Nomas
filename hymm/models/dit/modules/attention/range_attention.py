@@ -187,14 +187,16 @@ def range_attention(
         return torch.zeros_like(q), None
     mask = _cached_mask(q, k, q_ranges, k_ranges, attn_type_map, query_mask, key_mask)
     qq, kk, vv = (x.transpose(0, 1).unsqueeze(0) for x in (q, k, v))
-    out = compiled_flex()(
-        qq,
-        kk,
-        vv,
-        block_mask=mask,
-        scale=softmax_scale,
-        kernel_options={"ROWS_GUARANTEED_SAFE": False, "BLOCKS_ARE_CONTIGUOUS": False},
-    )
+    from hymm.utils.inference_metrics import stage
+    with stage("flex_attention_call"):
+        out = compiled_flex()(
+            qq,
+            kk,
+            vv,
+            block_mask=mask,
+            scale=softmax_scale,
+            kernel_options={"ROWS_GUARANTEED_SAFE": False, "BLOCKS_ARE_CONTIGUOUS": False},
+        )
     return out.squeeze(0).transpose(0, 1).contiguous(), None
 
 

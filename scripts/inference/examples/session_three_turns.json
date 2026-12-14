@@ -1,0 +1,27 @@
+[
+  {
+    "test_id": "scripted_walk",
+    "perspective_view": "third-person follow",
+    "Style": "real-world footage",
+    "subject_list": [
+      {"subject_id": "<|Subject1|>", "display_name": "a woman in a blue jacket", "subject_attribute": "An adult woman with short black hair, a blue jacket and grey trousers."}
+    ],
+    "segments": [
+      {
+        "start_time": "00:00.000", "end_time": "00:05.000",
+        "visual_description_long": "A woman in a blue jacket stands on a quiet park path beside a wooden bench. The camera follows from behind in soft daylight.",
+        "contained_actions": [{"start_time": "00:00.000", "end_time": "00:05.000", "action_description": "<|Subject1|> walks slowly along the path toward the bench."}]
+      },
+      {
+        "start_time": "00:05.000", "end_time": "00:10.000",
+        "description_change": "The wooden bench is now beside the woman. The same park path and daylight remain visible.",
+        "contained_actions": [{"start_time": "00:05.000", "end_time": "00:10.000", "action_description": "<|Subject1|> stops and turns toward the wooden bench."}]
+      },
+      {
+        "start_time": "00:10.000", "end_time": "00:15.000",
+        "description_change": "The woman is directly in front of the wooden bench beside the quiet park path.",
+        "contained_actions": [{"start_time": "00:10.000", "end_time": "00:15.000", "action_description": "<|Subject1|> sits down on the bench and looks across the park."}]
+      }
+    ]
+  }
+]
