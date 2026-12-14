@@ -1,10 +1,10 @@
 # 单卡脚本会话与 profiling
 
-本入口直接调用原生 `CPTCausalInferencePipeline`，一个进程加载一次模型，然后逐轮提交结构化提示词。无需 Web、Gateway、PE 服务或 Diffusers 推理接口；项目本身的 Python/CUDA 依赖仍须安装。预设使用 INT8 DiT（BF16 计算）、FP16 PixelUMM、INT8 KV、滑动窗口、SP=TP=1，以及文本编码器、DiT、VAE 的 CPU offload。保留缓存的调用使用 `no_grad`，不使用仅适用于完整离线样本的 `inference_mode`。
+本入口直接调用原生 `CPTCausalInferencePipeline`，一个进程加载一次模型，然后逐轮提交结构化提示词。无需 Web、Gateway、PE 服务或 Diffusers 推理接口；项目本身的 Python/CUDA 依赖仍须安装。预设使用 INT8 DiT（BF16 计算）、BF16 PixelUMM、INT8 KV、滑动窗口、SP=TP=1，以及文本编码器、DiT、VAE 的 CPU offload。保留缓存的调用使用 `no_grad`，不使用仅适用于完整离线样本的 `inference_mode`。
 
 ## 启动
 
-在 Linux GPU 服务器激活已安装仓库依赖的环境，从仓库根目录执行。VAE 必须使用非预量化 FP8 的权重；本入口关闭 CUTLASS/DeepGEMM FP8 路径，不依赖其 FP8 内核。实际 FP16 兼容性、显存与速度必须在目标 GPU 上验证，失败时不会自动切换精度或分辨率。
+在 Linux GPU 服务器激活已安装仓库依赖的环境，从仓库根目录执行。VAE 必须使用非预量化 FP8 的权重；本入口关闭 CUTLASS/DeepGEMM FP8 路径，不依赖其 FP8 内核。实际 BF16 兼容性、显存与速度必须在目标 GPU 上验证，失败时不会自动切换精度或分辨率。
 
 ```bash
 export SESSION_MODE=profile
@@ -49,4 +49,4 @@ compare 根目录包含 `comparison.json` 和 `report.md`，对比等待时间�
 
 ## 验收与限制
 
-运行 `python -m pytest tests/inference/test_single_gpu_session.py` 检查时间去重、输入隔离、失败保存和配置。真实 GPU 验收需要匹配权重与完整依赖：三轮视频均可解码、帧数符合请求，缓存段计数及位置递增，FP16 输出没有 NaN/Inf，trace 包含 Qwen/DiT/VAE/搬运/输出。异常会停止后续轮次并保留已有输出与报告；输出不自动回退。此入口没有在缺失权重的机器上声称通过完整模型验证。
+运行 `python -m pytest tests/inference/test_single_gpu_session.py` 检查时间去重、输入隔离、失败保存和配置。真实 GPU 验收需要匹配权重与完整依赖：三轮视频均可解码、帧数符合请求，缓存段计数及位置递增，BF16 输出没有 NaN/Inf，trace 包含 Qwen/DiT/VAE/搬运/输出。异常会停止后续轮次并保留已有输出与报告；输出不自动回退。此入口没有在缺失权重的机器上声称通过完整模型验证。

@@ -13,7 +13,7 @@ parallelism:
   dit_cpu_offload_for_decode: false
 model:
   vae:
-    vae_precision: fp16
+    vae_precision: bf16
     cutlass_fp8: false
     deepgemm_fp8: false
     cpu_offload: true

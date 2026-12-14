@@ -94,7 +94,7 @@ def validate_vae_output(pipe):
     def checked(video, **kwargs):
         with stage("vae_output_validation"):
             if not torch.isfinite(video).all().item():
-                raise FloatingPointError("FP16 VAE produced NaN or Inf before pixel clamping")
+                raise FloatingPointError("NaN or Inf detected in BF16 VAE output before pixel clamping")
         return original(video, **kwargs)
     pipe._postprocess_vae_video = checked
 
@@ -137,7 +137,7 @@ def run(options, overrides):
         required = {
             "parallelism.sp_size": 1, "parallelism.tp_size": 1,
             "parallelism.dit_cpu_offload": True, "parallelism.text_encoder_cpu_offload": True,
-            "vae.cpu_offload": True, "vae.vae_precision": "fp16",
+            "vae.cpu_offload": True, "vae.vae_precision": "bf16",
             "vae.cutlass_fp8": False, "vae.deepgemm_fp8": False,
             "inference.dit_weight_quantization": "int8", "inference.inference_mode": False,
             "inference.rollout_type": "seg_ar", "inference.seg_ar_segment_vae_decode": False,
@@ -185,7 +185,7 @@ def run(options, overrides):
                     for name, module in (("qwen", pipe.text_encoder), ("dit", pipe.transformer), ("vae", pipe.vae))}
         report["actual_models"] = dict(vae_parameter_dtypes=vae_dtypes,
                                      int8_linear_count=quantized_count, offload_controllers=offloads)
-        if vae_dtypes != ["torch.float16"] or not quantized_count or not all(offloads.values()):
+        if vae_dtypes != ["torch.bfloat16"] or not quantized_count or not all(offloads.values()):
             raise RuntimeError(f"Loaded model configuration mismatch: {report['actual_models']}")
         wrap_stage(pipe, "_encode_prompt", "qwen_text_encoding")
         if hasattr(pipe.text_encoder, "text2tokens"):

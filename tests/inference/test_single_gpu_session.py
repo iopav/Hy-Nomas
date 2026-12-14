@@ -126,7 +126,7 @@ def test_session_preset_resolves_required_overrides():
         return result
     cfg = resolve("experiment/single_gpu_session")
     assert cfg["parallelism"]["sp_size"] == cfg["parallelism"]["tp_size"] == 1
-    assert cfg["model"]["vae"]["vae_precision"] == "fp16"
+    assert cfg["model"]["vae"]["vae_precision"] == "bf16"
     assert cfg["model"]["vae"]["cutlass_fp8"] is False
     assert cfg["model"]["vae"]["deepgemm_fp8"] is False
     assert cfg["inference"]["inference_mode"] is False
@@ -199,7 +199,7 @@ def test_runner_continuation_and_partial_failure(monkeypatch, tmp_path, fail_tur
     args = SimpleNamespace(
         dit_weight=str(dit),
         parallelism=SimpleNamespace(sp_size=1, tp_size=1, dit_cpu_offload=True, text_encoder_cpu_offload=True),
-        vae=SimpleNamespace(checkpoint=str(vae), cpu_offload=True, vae_precision="fp16", cutlass_fp8=False, deepgemm_fp8=False),
+        vae=SimpleNamespace(checkpoint=str(vae), cpu_offload=True, vae_precision="bf16", cutlass_fp8=False, deepgemm_fp8=False),
         dataset=SimpleNamespace(json_prompt_normalize_action_timestamp=True),
         inference=SimpleNamespace(dit_weight_quantization="int8", inference_mode=False,
             rollout_type="seg_ar", seg_ar_segment_vae_decode=False, video_fps=24, torch_compile=False,
@@ -223,7 +223,7 @@ def test_runner_continuation_and_partial_failure(monkeypatch, tmp_path, fail_tur
     instances = []
     class Pipeline:
         def __init__(self, *unused):
-            self.vae = torch.nn.Linear(1, 1).half()
+            self.vae = torch.nn.Linear(1, 1).bfloat16()
             self.text_encoder = torch.nn.Linear(1, 1)
             self.transformer = FakeInt8()
             for model in (self.vae, self.text_encoder, self.transformer):
