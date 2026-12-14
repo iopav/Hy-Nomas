@@ -4,6 +4,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +23,18 @@ def seconds(value):
     return result
 
 
+def turn_span(segment, index, fps):
+    start, end = seconds(segment["start_time"]), seconds(segment["end_time"])
+    if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+        raise ValueError(f"Turn {index + 1}: invalid time interval {start} to {end} seconds")
+    # Match the offline loader: truncate cumulative boundaries, not durations.
+    frames = int(end * fps) - int(start * fps)
+    if frames <= 0:
+        raise ValueError(f"Turn {index + 1}: {start:g} to {end:g} seconds maps to "
+                         f"zero frames at {fps} fps; extend the segment")
+    return start, end, frames
+
+
 def load_session(path, fps):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
@@ -30,15 +43,12 @@ def load_session(path, fps):
     if not item.get("subject_list") or not item.get("segments"):
         raise ValueError("Session requires subject_list and nonempty segments")
     previous = 0.0
-    for segment in item["segments"]:
+    for index, segment in enumerate(item["segments"]):
         if segment.get("segment_control", "prompt") != "prompt":
             raise ValueError("This entry point supports text turns only")
-        start, end = seconds(segment["start_time"]), seconds(segment["end_time"])
-        if abs(start - previous) > 1e-6 or end <= start:
+        start, end, _ = turn_span(segment, index, fps)
+        if abs(start - previous) > 1e-6 or int(start * fps) != int(previous * fps):
             raise ValueError("Segments must form a contiguous increasing timeline starting at zero")
-        frames = (end - start) * fps
-        if abs(frames - round(frames)) > 1e-5 or round(frames) <= 0:
-            raise ValueError("Turn duration must map to a positive integral frame count")
         previous = end
     if item.get("camera_trajectory_spec") or item.get("camera_trajectory"):
         raise ValueError("Camera trajectories are outside this text-session entry point")
@@ -63,8 +73,8 @@ def prepare_turn(item, index, args, builder):
         prompt = json.dumps({"segments": json.loads(prompt)["segments"]}, ensure_ascii=False)
     if count != 1:
         raise ValueError("Expected exactly one prompt per request")
-    duration = seconds(segment["end_time"]) - seconds(segment["start_time"])
-    return prompt, round(duration * args.inference.video_fps), duration
+    start, end, frames = turn_span(segment, index, args.inference.video_fps)
+    return prompt, frames, end - start
 
 
 def wrap_stage(instance, method_name, label):

@@ -23,6 +23,17 @@ def test_timeline_and_frame_validation(tmp_path):
         cli.load_session(path, 24)
 
 
+def test_fractional_benchmark_and_shared_boundaries():
+    item = cli.load_session(ROOT / "perf_bench/test_prompt.json", 24)
+    counts = [cli.turn_span(s, i, 24)[2] for i, s in enumerate(item["segments"])]
+    assert counts[-1] == 168 and sum(counts) == 1608
+    spans = [(0, 1.03), (1.03, 2.06), (2.06, 3)]
+    assert [cli.turn_span(dict(start_time=a, end_time=b), i, 24)[2]
+            for i, (a, b) in enumerate(spans)] == [24, 25, 23]
+    with pytest.raises(ValueError, match="Turn 2: .*zero frames at 24 fps"):
+        cli.turn_span(dict(start_time=1, end_time=1.01), 1, 24)
+
+
 def test_future_turns_not_shaped_or_encoded():
     item = cli.load_session(ROOT / "scripts/inference/examples/session_three_turns.json", 24)
     args = SimpleNamespace(inference=SimpleNamespace(no_desc_long_after_first=True,
