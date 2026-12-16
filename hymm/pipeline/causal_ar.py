@@ -1808,6 +1808,11 @@ class CPTCausalInferencePipeline(BasePipeline):
                 chunk_schedule.append((seg_idx, seg_start, seg_end))
 
         total_chunks = len(chunk_schedule)
+        benchmark = os.getenv("HY_GRID_PASS")
+        if benchmark:
+            self.grid_chunks = []
+            self.grid_text_counts = []
+            self.grid_events = []
         logger.info(f"  Total chunks: {total_chunks}")
         for ci, (si, cs, ce) in enumerate(chunk_schedule):
             logger.info(
@@ -2166,6 +2171,9 @@ class CPTCausalInferencePipeline(BasePipeline):
                 chunk_schedule
             ):
                 chunk_start_time = time.time()
+                if benchmark == "speed":
+                    start_event = torch.cuda.Event(enable_timing=True)
+                    start_event.record()
                 chunk_latent_frames = chunk_latent_end - chunk_latent_start
                 is_last_chunk_of_seg = (
                     chunk_idx + 1 == len(chunk_schedule)
@@ -2208,6 +2216,22 @@ class CPTCausalInferencePipeline(BasePipeline):
                 # duplicate the segment's text keys in attention (a train/inference
                 # mismatch: training keeps exactly one text block per segment).
                 is_first_chunk_of_seg = seg_idx not in segments_with_cached_txt
+                if benchmark:
+                    video_tokens = chunk_latent_frames * tokens_per_frame
+                    text_slots = int(text_states.shape[1])
+                    if is_first_chunk_of_seg:
+                        self.grid_text_counts.append(text_mask[0].bool().sum() if text_mask is not None else text_slots)
+                    # Global logical lengths before SP padding and masking, for denoising.
+                    self.grid_chunks.append(dict(
+                        segment=seg_idx, chunk=chunk_idx, start_latent=chunk_latent_start,
+                        end_latent=chunk_latent_end, chunk_latents=chunk_latent_frames,
+                        segment_latents=latent_boundaries[seg_idx+1] - latent_boundaries[seg_idx],
+                        tokens_per_latent=tokens_per_frame, video_tokens=video_tokens,
+                        text_slots=text_slots, history_slots=self.cache_valid_len,
+                        q_slots=video_tokens + text_slots,
+                        kv_slots=self.cache_valid_len + video_tokens + (text_slots if is_first_chunk_of_seg else 0),
+                        segment_start=latent_boundaries[seg_idx], segment_end=latent_boundaries[seg_idx+1],
+                    ))
                 if preserve_kv_cache and is_first_chunk_of_seg:
                     segment_noise_rng_states[seg_idx] = (
                         noise_growth_rollback if chunk_idx == 0 and noise_growth_rollback is not None
@@ -2242,7 +2266,13 @@ class CPTCausalInferencePipeline(BasePipeline):
                     seg_offs = intra_seg_txt_offsets_per_seg[seg_idx]
                     seg_wins = intra_seg_vid_windows_per_seg[seg_idx]
                     if seg_offs is not None and seg_wins is not None:
-                        chunk_intra_windows = seg_wins
+                        # Action windows are segment-relative. Only the first
+                        # chunk has current text keys and consumes these windows.
+                        chunk_intra_windows = (
+                            [[a, min(b, chunk_latent_frames), action]
+                             for a, b, action in seg_wins if a < chunk_latent_frames]
+                            if is_chunk_ar else seg_wins
+                        )
                         if do_camera_cfg:
                             chunk_intra_offsets = [None, None, seg_offs]
                         elif do_text_cfg:
@@ -3319,6 +3349,10 @@ class CPTCausalInferencePipeline(BasePipeline):
                                 )
 
                 chunk_end_time = time.time()
+                if benchmark == "speed":
+                    end_event = torch.cuda.Event(enable_timing=True)
+                    end_event.record()
+                    self.grid_events.append((start_event, end_event))
                 logger.info(
                     f"Chunk {chunk_idx + 1} time: {chunk_end_time - chunk_start_time:.2f}s "
                     f"(denoise: {denoise_end - denoise_start:.2f}s, "

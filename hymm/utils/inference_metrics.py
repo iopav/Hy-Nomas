@@ -170,3 +170,15 @@ def profiled(name):
                 return method(*args, **kwargs)
         return wrapped
     return decorate
+
+
+def install_pipeline_stages(pipe):
+    """Share session stage boundaries with the offline pipeline on each rank."""
+    for owner, method, label in (
+        (pipe, "_encode_prompt", "qwen_text_encoding"),
+        (pipe.text_encoder, "text2tokens", "tokenization"),
+        (pipe, "_decode_latents", "vae_total"),
+    ):
+        original = getattr(owner, method, None)
+        if original is not None:
+            setattr(owner, method, profiled(label)(original))

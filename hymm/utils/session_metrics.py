@@ -179,6 +179,27 @@ def write_report(directory, report):
 
 def export_profile(profiler, directory, turn):
     stem = Path(directory) / f"turn{turn:03d}"
+    _export_tables(profiler, stem)
+
+
+@contextmanager
+def profile_rank(directory, rank, device):
+    """One whole measured sample per rank, without synchronous stage timers."""
+    from hymm.utils.inference_metrics import observe_stages
+    from hymm.distributed.communications import _sp_traffic
+    activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    traffic = dict(sp_all_to_all_calls=0, sp_all_to_all_send_bytes=0)
+    token = _sp_traffic.set(traffic)
+    try:
+        with torch.profiler.profile(activities=activities) as profiler, observe_stages(TurnRecorder("timeline", device)):
+            yield
+    finally:
+        _sp_traffic.reset(token)
+    write_json(directory / f"traffic.rank{rank}.json", traffic)
+    _export_tables(profiler, directory / f"sample.rank{rank}")
+
+
+def _export_tables(profiler, stem):
     profiler.export_chrome_trace(str(stem) + ".chrome_trace.json.gz")
     averages = profiler.key_averages()
     for label, key in (("cpu_self", "self_cpu_time_total"), ("cuda_self", "self_device_time_total")):

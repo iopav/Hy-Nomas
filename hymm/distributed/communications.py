@@ -4,6 +4,7 @@
 # DeepSpeed Team
 
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Tuple
 
@@ -11,6 +12,17 @@ import torch
 import torch.distributed as dist
 
 from torch.nn import functional as F
+
+
+_sp_traffic = ContextVar("sp_traffic", default=None)
+
+
+def _record_sp_send(tensor, peers):
+    """Equal-split all-to-all, including padding but excluding the local slice."""
+    traffic = _sp_traffic.get()
+    if traffic is not None:
+        traffic["sp_all_to_all_calls"] += 1
+        traffic["sp_all_to_all_send_bytes"] += tensor.numel() * tensor.element_size() // peers * (peers - 1)
 
 
 @dataclass(frozen=True)
@@ -127,6 +139,7 @@ def _all_to_all_4D(
         # https://pytorch.org/docs/stable/distributed.html#torch.distributed.all_to_all_single
         # (P, seq_len/P, bs, hc/P, hs) scatter seqlen -all2all-> (P, seq_len/P, bs, hc/P, hs) scatter head
         if seq_world_size > 1:
+            _record_sp_send(input_t, seq_world_size)
             dist.all_to_all_single(output, input_t, group=group)
             if use_sync:
                 torch.cuda.synchronize()
@@ -181,6 +194,7 @@ def _all_to_all_4D(
         # https://pytorch.org/docs/stable/distributed.html#torch.distributed.all_to_all_single
         # (P, bs x hc/P, seqlen/P, hs) scatter seqlen -all2all-> (P, bs x seq_len/P, hc/P, hs) scatter head
         if seq_world_size > 1:
+            _record_sp_send(input_t, seq_world_size)
             dist.all_to_all_single(output, input_t, group=group)
             if use_sync:
                 torch.cuda.synchronize()

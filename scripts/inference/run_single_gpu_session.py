@@ -77,15 +77,6 @@ def prepare_turn(item, index, args, builder):
     return prompt, frames, end - start
 
 
-def wrap_stage(instance, method_name, label):
-    from hymm.utils.inference_metrics import stage
-    original = getattr(instance, method_name)
-    def wrapped(*args, **kwargs):
-        with stage(label):
-            return original(*args, **kwargs)
-    setattr(instance, method_name, wrapped)
-
-
 def validate_vae_output(pipe):
     """Check before postprocessing can clamp an overflow to a finite pixel."""
     import torch
@@ -120,7 +111,7 @@ def run(options, overrides):
     from configs.config import parse_args
     from hymm.utils.session_metrics import TurnRecorder, write_json, write_report, export_profile
     from hymm.utils.session_metrics import grouped_wait, timeline_summary, trace_events
-    from hymm.utils.inference_metrics import observe_stages, stage
+    from hymm.utils.inference_metrics import install_pipeline_stages, observe_stages, stage
     from hymm.utils.video_output import video_to_uint8_numpy
 
     output = Path(options.output).resolve()
@@ -187,10 +178,7 @@ def run(options, overrides):
                                      int8_linear_count=quantized_count, offload_controllers=offloads)
         if vae_dtypes != ["torch.bfloat16"] or not quantized_count or not all(offloads.values()):
             raise RuntimeError(f"Loaded model configuration mismatch: {report['actual_models']}")
-        wrap_stage(pipe, "_encode_prompt", "qwen_text_encoding")
-        if hasattr(pipe.text_encoder, "text2tokens"):
-            wrap_stage(pipe.text_encoder, "text2tokens", "tokenization")
-        wrap_stage(pipe, "_decode_latents", "vae_total")
+        install_pipeline_stages(pipe)
         validate_vae_output(pipe)
         selected = {int(v) for v in options.profile_turns.split(",") if v.strip()}
         if any(v < 1 for v in selected):

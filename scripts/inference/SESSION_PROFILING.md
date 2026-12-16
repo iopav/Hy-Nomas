@@ -1,4 +1,69 @@
-# 单卡脚本会话与 profiling
+# 单卡会话与多卡离线 profiling
+
+## 5090 控制变量实验
+
+在原容器和仓库根目录，指定已验证的 5090 配置。保留工作命令中的权重、Qwen、输入路径等公共 Hydra 参数，放在双连字符后。去掉手工设置的并行度、输出目录、种子、分辨率、稀疏、分块、profile 等由脚本控制的参数。输入使用普通离线 JSON 的第一条样本，预计算 Demo 相机和 skip_first_turn 不支持 chunk_ar。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python benchmark_5090.py --config configs/experiment/inference_5090.yaml \
+    --chunk-size 5 --seed 42 -- \
+    dit_weight="${Hy_Nomas_Model_Path}/DiT/distilled/diffusion_pytorch_model_ema_0_995.safetensors" \
+    model.vae.checkpoint="${Hy_Nomas_Model_Path}/VAE/PixelUMM_FT/diffusion_pytorch_model.safetensors" \
+    inference.prompt=/path/to/prompts.json
+```
+
+默认依次测试 720×1280、480×832，每个尺寸按 seg_ar 稠密、seg_ar 稀疏、chunk_ar 稠密、chunk_ar 稀疏排列。默认 SP8、TP1，使用 Flex、完整历史、整段视频最终解码。两种稀疏配置统一选择 Triton BF16 路由、compact 布局、节省显存模式、禁用路由复用。保留率和前置稠密层、步数继承实际配置。查看各目录 effective_config.yaml 和 command.json。正式样本每卡都要通过稀疏调用计数检查。
+
+每组启动 speed、modules、operators 三个独立进程组，每次加载后同输入预热一次再测一次。共 24 次启动和 48 次推理。长输入会生成很大的逐卡 trace，优先用同一个短样本完成检查。可在双连字符前加 `--dry-run` 预览计划，`--passes speed` 只测 FPS，`--passes modules operators` 只采集分析结果，`--no-warmup` 测首次调用。每次使用新的输出目录，可用 `--output output/my_run` 指定。单组失败会留下 run.log 和错误，继续后续组合，最终返回非零退出码。
+
+| 文件 | 统计口径 |
+|---|---|
+| output/grid_时间/fps.csv | 仅 speed，实际输出帧数除以最慢 rank 的样本秒数。realtime_ratio 为生成 FPS 除以播放 FPS。排除加载、预热、MP4 编码和写盘，不衡量直播首帧延迟 |
+| summary.csv | 全部运行状态、实际输出尺寸、显存、输入签名、长度和失败原因。模块、算子运行的耗时含采集开销 |
+| 每组各阶段的 segments.csv、chunks.csv | 分段和实际分块长度，以 latent 帧为单位。尾块过短会并入前块。视频 token 按实际空间网格统计，valid_text_tokens 扣除文本 padding。q_slots、kv_slots 是去噪时全局 Q/KV 序列长度，包含文本填充，未扣注意力掩码和稀疏筛选，不含 SP 通信填充。speed 还包含各 rank 的 CUDA event 区间，覆盖 AR 分块计算及缓存，不含整片 VAE 和文本编码 |
+| modules/rank_timings.md、rank_stages.csv | 各卡分组和细分计时，使用下文相同口径。稀疏路径看 sparse_attention，不能仅看 flex_attention_call |
+| operators/sample.rankN.* | 全样本 CPU、CUDA 算子自耗时前 100 和完整压缩 trace，包含 Qwen、DiT、VAE 和 CPU 输出交接 |
+| operators/communication.csv | 按 rank 统计名称含 NCCL 的 GPU kernel 时间并集、与其它 kernel 的重叠、无其它 kernel 重叠的时间、c10d 主机调用次数。无匹配时留空。NCCL kernel 可能包含等待，独占时间不等于可消除的延迟 |
+| operators/traffic.rankN.json | 仓库 SP 等分 all_to_all_single 的调用次数和本卡发给其它卡的逻辑字节，包含通信填充，排除本地分片。其他 collectives、协议开销和 PCIe 物理流量不在此计数中 |
+
+## 多卡离线推理
+
+在仓库根目录沿用跑通的 `inference_from_config.sh` 命令、模型和并行度。无需设置 SESSION_MODE。以下示例用 Bash 函数保留原命令的参数，将原来的 save_path 和 profile_memory 选项移除以避免重复。每次运行用新目录，避免跳过已有视频或混入旧结果。
+
+```bash
+profile_offline() {
+    local out
+    out=$(mktemp -d ./rank_profile_XXXXXXXX) || return 1
+    echo "Output $out"
+    (
+        unset HY_PROFILE_DIR
+        bash scripts/inference/inference_from_config.sh "$@" \
+            inference.profile_memory=true inference.save_path="$out"
+    ) && python -m scripts.inference.summarize_rank_timings "$out" --world-size 8
+}
+
+# 将原命令开头的 bash scripts/inference/inference_from_config.sh 替换为 profile_offline
+# 已经有带 depth 和 wall_seconds 的 *.stages.rank*.jsonl 时可以直接运行
+python -m scripts.inference.summarize_rank_timings ./outputs/your_run --world-size 8
+```
+
+`rank_timings.md` 按样本横向比较各 rank 的模块耗时和峰值显存。`rank_stages.csv` 保留每个 rank 的阶段名称、调用次数、包含子阶段的耗时、扣除子阶段的耗时和占比。日志按完成顺序写入，同名日志多次追加时只读取最后一次完整运行，末次不完整会报错。模型加载见 `model_load.rank*.json`。适用于单个模型并行组，每个样本都由全部 rank 处理。
+
+计时覆盖推理到输出交给 CPU，排除视频编码、写盘和模型加载。阶段边界同步会计入等待并改变并行重叠，首次调用还可能包含编译。各卡之间存在并行，不能把它们的秒数相加。Flex 只统计已标记的 range attention 调用，未单独标记的通信仍留在所属阶段。旧日志包含的阶段取决于运行时版本。
+
+单独看算子时，在另一个新输出目录用原离线命令运行，设 `inference.profile_memory=false`。在启动前执行以下命令。
+
+```bash
+export HY_PROFILE_DIR="$(mktemp -d "$PWD/rank_traces_XXXXXXXX")"
+export HY_PROFILE_RANKS=0,1,2,3,4,5,6,7
+export HY_PROFILE_SEGMENTS=0
+export HY_PROFILE_SHAPES=0 HY_PROFILE_MEMORY=0 HY_PROFILE_STACK=0
+```
+
+窗口按 forward_with_cache 的缓存写入从 0 连续计数，直到下一个 DiT forward 前或 finalize 才关闭。窗口可能包含其间的解码和主机工作，不覆盖首次 DiT 之前的文本编码。每卡查看 segment00.rankN.cuda_self.txt、cpu_self.txt、chrome_trace.json.gz 和 windows.rankN.json。trace 结束后执行 `unset HY_PROFILE_DIR`。
+
+## 单卡脚本会话
 
 本入口直接调用原生 `CPTCausalInferencePipeline`，一个进程加载一次模型，然后逐轮提交结构化提示词。无需 Web、Gateway、PE 服务或 Diffusers 推理接口；项目本身的 Python/CUDA 依赖仍须安装。预设使用 INT8 DiT（BF16 计算）、BF16 PixelUMM、INT8 KV、滑动窗口、SP=TP=1，以及文本编码器、DiT、VAE 的 CPU offload。保留缓存的调用使用 `no_grad`，不使用仅适用于完整离线样本的 `inference_mode`。
 

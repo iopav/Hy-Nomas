@@ -1708,12 +1708,20 @@ def main():
                 world_mesh=world_mesh,
             )
 
+    grid_pass = os.getenv("HY_GRID_PASS")
+    if (profile_memory or grid_pass == "operators") and rollout_type in ("seg_ar", "chunk_ar"):
+        from hymm.utils.inference_metrics import install_pipeline_stages
+        install_pipeline_stages(pipeline)
+
     # Opt-in torch.profiler windows; a no-op unless HY_PROFILE_DIR is set.
     from hymm.utils.torch_profile_windows import install as _install_window_profiler
 
     window_profiler = _install_window_profiler(pipeline, rank)
 
     Path(args.inference.save_path).mkdir(parents=True, exist_ok=True)
+    if grid_pass and rank == 0:
+        from omegaconf import OmegaConf
+        OmegaConf.save(args, Path(args.inference.save_path) / "effective_config.yaml")
     Path(args.inference.save_path, f"model_load.rank{rank}.json").write_text(
         json.dumps(load_metrics.summary(), indent=2) + "\n"
     )
@@ -1995,7 +2003,14 @@ def main():
 
     skipped_count = 0
 
+    grid_warmup = grid_pass and os.getenv("HY_GRID_WARMUP") == "1"
+    if grid_pass:
+        if len(indexed_entries) != 1 or rollout_type not in ("seg_ar", "chunk_ar"):
+            raise ValueError("Grid requires one AR sample per rank")
+        if grid_warmup:
+            indexed_entries = list(indexed_entries) * 2
     for entry_idx, (global_entry_idx, prompt_entry) in enumerate(indexed_entries):
+        warming = grid_warmup and entry_idx == 0
         if args.dit.seg_ar_attention_backend == "flex":
             from hymm.models.dit.modules.attention.range_attention import (
                 clear_range_cache, reset_range_stats,
@@ -2210,8 +2225,16 @@ def main():
         if args.inference.torch_compile:
             from hymm.models.dit.modules.nomas_compile_prepost import compilation_snapshot, compilation_delta
             compile_before = compilation_snapshot()
-        with offline_sample_mode(inference_mode_enabled), InferenceMetrics(
-            device, detailed=profile_memory, jsonl=sample_metrics_path
+        from contextlib import nullcontext
+        trace = nullcontext()
+        if grid_pass and not warming:
+            if dist.is_initialized():
+                dist.barrier()
+            if grid_pass == "operators":
+                from hymm.utils.session_metrics import profile_rank
+                trace = profile_rank(Path(args.inference.save_path), rank, device)
+        with trace, offline_sample_mode(inference_mode_enabled), InferenceMetrics(
+            device, detailed=profile_memory and not warming, jsonl=None if warming else sample_metrics_path
         ) as sample_metrics:
             # Persist the final DiT latents alongside each generated video.
             if getattr(args.inference, "save_latents", False):
@@ -2267,6 +2290,9 @@ def main():
                     output[0], chunk_frames=args.inference.output_chunk_frames,
                 ) if rank_within_sp == 0 else None
                 del output
+        if warming:
+            del video_np
+            continue
         rank_metrics = dict(sample_metrics.summary(), rank=rank,
                             execution_mode="inference_mode" if inference_mode_enabled else "no_grad",
                             model_storage_bytes={
@@ -2274,6 +2300,10 @@ def main():
                                 "text_encoder": tensor_storage_bytes(pipeline.text_encoder),
                                 "vae": tensor_storage_bytes(pipeline.vae),
                             })
+        if grid_pass:
+            rank_metrics["sparse_calls"] = sum(pipeline._last_kv_optimization_audit["sparse_calls"])
+            rank_metrics["ar_chunk_ms"] = [a.elapsed_time(b) for a, b in pipeline.grid_events]
+            rank_metrics["gpu"] = torch.cuda.get_device_name(device)
         if compile_before is not None:
             rank_metrics["compilation"] = compilation_delta(compile_before)
         if model_parallel_size > 1:
@@ -2347,6 +2377,14 @@ def main():
                     row["compilation"]["compiler_invoked"] for row in all_rank_metrics
                 )
             sample_performance["generated_fps"] = len(video_np) / sample_performance["total_seconds"]
+            if grid_pass:
+                text_counts = [int(n) for n in pipeline.grid_text_counts]
+                for chunk in pipeline.grid_chunks:
+                    chunk["valid_text_tokens"] = text_counts[chunk["segment"]]
+                    chunk["valid_q_tokens"] = chunk["video_tokens"] + chunk["valid_text_tokens"]
+                sample_performance.update(chunks=pipeline.grid_chunks, rollout=rollout_type,
+                                          steps=args.inference.infer_steps_video,
+                                          input_boundaries=list(entry_boundaries) if entry_boundaries is not None else None)
             sample_performance["duration_seconds"] = len(video_np) / args.inference.video_fps
             sample_sequence += 1
 
