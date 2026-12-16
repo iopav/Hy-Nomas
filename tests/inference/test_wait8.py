@@ -52,5 +52,5 @@ def test_case_preview(capsys):
     for i, case in enumerate(original("all", 0), 1):
         assert wait8.main([str(i), "--dry-run"]) == 0
         output = capsys.readouterr().out
-        assert "[1/1]" in output and case.label in output
+        assert "[3/3]" in output and case.label in output
         assert bench2.matrix is original

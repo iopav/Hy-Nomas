@@ -75,21 +75,7 @@ def wait(args):
 def one_case(number, options, preview):
     import bench2
 
-    original = bench2.matrix
-
-    def selected(suite, tile):
-        if suite != "all":
-            raise ValueError("Case numbers use the full 36-case matrix. Omit --suite.")
-        cases = original(suite, tile)
-        case = list(cases)[number - 1]
-        return {case: cases[case]}
-
-    # Scope the selection to this process, preserving the existing runner and reports.
-    bench2.matrix = selected
-    try:
-        return bench2.main((["--dry-run"] if preview else []) + options)
-    finally:
-        bench2.matrix = original
+    return bench2.main(["--case", str(number)] + (["--dry-run"] if preview else []) + options)
 
 
 def main(argv=None):
@@ -111,8 +97,6 @@ def main(argv=None):
     if not args.check:
         if cmd[0].isdigit():
             number = int(cmd[0])
-            if not 1 <= number <= 36:
-                parser.error("Case number must be 1..36")
             report(f"Preview of bench2 case {number}. Output timestamp is assigned at launch.")
             one_case(number, cmd[1:], True)
             if "--dry-run" in cmd:

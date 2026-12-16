@@ -10,7 +10,9 @@ import bench2
 
 def test_comparisons():
     cases = bench2.matrix("all", 0)
-    assert len(cases) == len({c.label for c in cases}) == 36
+    assert len(cases) == len({c.label for c in cases}) == 40
+    assert list(cases)[18] == bench2.Case(480, 832, 0)
+    assert [c.tile for c in list(cases)[36:]] == [512, 256, 512, 256]
     for h, w in [(720, 1280), (480, 832)]:
         def group(name):
             return {c for c, groups in cases.items() if name in groups and (c.height, c.width) == (h, w)}
@@ -62,8 +64,66 @@ def test_grid(tmp_path, monkeypatch):
         (Path(opts["inference.save_path"]) / "a.performance.json").write_text(json.dumps(data))
 
     monkeypatch.setattr(subprocess, "run", launch)
-    assert bench2.main(["--output", str(root), "--from-run", str(source)]) == 1
+    assert bench2.main(["--speed-only", "--output", str(root), "--from-run", str(source)]) == 1
     with (root / "fps.csv").open(encoding="utf-8-sig") as stream:
         rows = list(csv.DictReader(stream))
-    assert len(rows) == 36 and sum(r["status"] == "failed" for r in rows) == 4
+    assert len(rows) == 40 and sum(r["status"] == "failed" for r in rows) == 4
     assert [r["first_frame_ar_s"] for r in rows if r["stream"] == "True"] == ["2.5", "2.5"]
+    # Old directories have no manifest. Recover their inputs and only retry failed jobs.
+    (root / "bench2.json").unlink()
+    attempts = []
+    def retry(cmd, **kwargs):
+        attempts.append(cmd)
+        launch(cmd, **kwargs)
+    monkeypatch.setattr(subprocess, "run", retry)
+    assert bench2.main(["--resume", str(root), "--speed-only"]) == 1
+    assert len(attempts) == 4
+
+
+def test_resume_each_pass(tmp_path, monkeypatch):
+    root = tmp_path / "results"
+    config = tmp_path / "preset.yaml"
+    config.write_text("name: test")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    calls = []
+
+    def launch(cmd, env, **kwargs):
+        calls.append(env["HY_GRID_PASS"])
+        if calls == ["speed", "modules"]:
+            raise subprocess.CalledProcessError(1, cmd)
+
+    def collect(path, phase, rollout, sparse, world):
+        files = ["a.performance.json", "chunks.csv", "segments.csv"]
+        if phase == "modules":
+            files += ["rank_stages.csv", "rank_timings.md"]
+        if phase == "operators":
+            files.append("communication.csv")
+            for r in range(world):
+                files += [f"sample.rank{r}.cpu_self.txt", f"sample.rank{r}.cuda_self.txt",
+                          f"sample.rank{r}.chrome_trace.json.gz", f"traffic.rank{r}.json"]
+        for name in files:
+            (path / name).write_text("test")
+        return dict(prompt_sha256="a", seed=42, steps=8, frames=4, playback_fps=24,
+                    segment_latents="[1]", chunk_latents="[1]", actual_hw="480x832")
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    monkeypatch.setattr(bench2, "collect", collect)
+    assert bench2.main(["--case", "19", "--config", str(config), "--output", str(root)]) == 1
+    assert calls == ["speed", "modules", "operators"]
+    resume = ["--resume", str(root)]
+    calls.clear()
+    assert bench2.main(resume) == 0
+    assert calls == ["modules"]
+    assert len(list(root.glob("*/modules.previous_*/run.log"))) == 1
+    calls.clear()
+    assert bench2.main(resume) == 0 and not calls
+    next(root.glob("*/operators/sample.rank7.cuda_self.txt")).unlink()
+    assert bench2.main(resume + ["--dry-run"]) == 0 and not calls
+    assert bench2.main(resume) == 0 and calls == ["operators"]
+    with (root / "summary.csv").open(encoding="utf-8-sig") as stream:
+        assert [r["status"] for r in csv.DictReader(stream)] == ["ok"] * 3
+    with pytest.raises(SystemExit):
+        bench2.main(resume + ["--seed", "123"])
+    config.write_text("name: changed")
+    with pytest.raises(SystemExit):
+        bench2.main(resume)
