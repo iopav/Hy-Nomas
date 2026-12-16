@@ -323,22 +323,15 @@ def cache_sparse_attention(q_full, full_k, full_v, kv_mask, cur_txt_mask,
     device = q_full.device
     if q_full.shape[1] != nq+cur_txt_mask.shape[1]:
         raise ValueError('SP padding/true query length mismatch in sparse attention')
-    if not cache_txt and (context.get('backend') != 'flex'
-                          or config.get('flex_sparse_layout', 'compact') != 'compact'
-                          or config.get('route_refresh_steps')):
-        raise ValueError('Sparse chunk continuation requires compact Flex without route reuse')
-    # Match nomas_cpt: continuation writes attend temporary text, but only
-    # commit video. Continuation denoising reads text solely from history.
-    current_text_keys = cache_txt or update_cache
+    if not cache_txt:
+        raise ValueError('Initial Nomas sparse implementation requires seg_ar (cache_txt=True)')
     order, q_lengths, prototype_slots = spatial_layout(frames,height,width,device,spatial_block)
     records = trim_cache(cache, cache_valid_len)
     if sum(r.end-r.start for r in records) != cache_valid_len:
         raise ValueError('Sparse metadata does not cover the existing KV cache')
     if any((r.height, r.width) != (height, width) for r in records):
         raise ValueError('Sparse cache spatial geometry changed')
-    end = cache_valid_len + nq + (cur_txt_mask.shape[1] if cache_txt else 0)
-    if full_k.shape[1] != cache_valid_len + nq + (cur_txt_mask.shape[1] if current_text_keys else 0):
-        raise ValueError("Unexpected sparse attention KV length")
+    end = full_k.shape[1]
     out = None if head_packing else torch.zeros_like(q_full)
     new_protos = []
     timings = {}
@@ -423,7 +416,7 @@ def cache_sparse_attention(q_full, full_k, full_v, kv_mask, cur_txt_mask,
         block_ids.append(qids)
         kvidx = torch.cat(video_orders)
         histtxt = torch.cat(text_orders) if text_orders else order[:0]
-        korder = torch.cat((kvidx, histtxt, cache_valid_len+nq+txt_idx)) if current_text_keys else torch.cat((kvidx, histtxt))
+        korder = torch.cat((kvidx, histtxt, cache_valid_len+nq+txt_idx))
         if not config.get('memory_efficient', False):
             k = full_k[batch].index_select(0, korder)
             v = full_v[batch].index_select(0, korder)
@@ -548,8 +541,7 @@ def cache_sparse_attention(q_full, full_k, full_v, kv_mask, cur_txt_mask,
             packed = from_module.attention(q, k, v, selected, nq, kvidx.numel(),
                 histtxt.numel(), txt_idx.numel(), offs, wins, variable_ranges,
                 cache.setdefault('attention_stats', {}),
-                q_lengths=q_lengths,k_lengths=all_k_lengths,
-                **({} if current_text_keys else {"current_text_keys": False}))
+                q_lengths=q_lengths,k_lengths=all_k_lengths)
         _AUDIT['sparse_'+backend+'_calls'] += 1
         _AUDIT['cache_write_calls'] += int(update_cache)
         if backend=='flex':

@@ -13,9 +13,9 @@ python benchmark_5090.py --config configs/experiment/inference_5090.yaml \
     inference.prompt=/path/to/prompts.json
 ```
 
-默认依次测试 720×1280、480×832，每个尺寸按 seg_ar 稠密、seg_ar 稀疏、chunk_ar 稠密、chunk_ar 稀疏排列。默认 SP8、TP1，使用 Flex、完整历史、整段视频最终解码。两种稀疏配置统一选择 Triton BF16 路由、compact 布局、节省显存模式、禁用路由复用。保留率和前置稠密层、步数继承实际配置。查看各目录 effective_config.yaml 和 command.json。正式样本每卡都要通过稀疏调用计数检查。
+默认依次测试 720×1280、480×832，每个尺寸运行 seg_ar 稠密、seg_ar 稀疏和 chunk_ar 稠密。原版稀疏注意力要求 cache_txt=True，脚本跳过稀疏 chunk_ar，在汇总表中标记 UNSUPPORTED。默认 SP8、TP1，使用 Flex、完整历史、整段视频最终解码。稀疏组使用 Triton BF16 路由、compact 布局和节省显存模式。路由刷新步数、保留率和前置稠密层、步数继承实际配置。查看各目录 effective_config.yaml 和 command.json。正式样本每卡都要通过稀疏调用计数检查。
 
-每组启动 speed、modules、operators 三个独立进程组，每次加载后同输入预热一次再测一次。共 24 次启动和 48 次推理。长输入会生成很大的逐卡 trace，优先用同一个短样本完成检查。可在双连字符前加 `--dry-run` 预览计划，`--passes speed` 只测 FPS，`--passes modules operators` 只采集分析结果，`--no-warmup` 测首次调用。每次使用新的输出目录，可用 `--output output/my_run` 指定。单组失败会留下 run.log 和错误，继续后续组合，最终返回非零退出码。
+每组启动 speed、modules、operators 三个独立进程组，每次加载后同输入预热一次再测一次。默认共 18 次启动和 36 次推理。长输入会生成很大的逐卡 trace，优先用同一个短样本完成检查。可在双连字符前加 `--dry-run` 预览计划，`--passes speed` 只测 FPS，`--passes modules operators` 只采集分析结果，`--no-warmup` 测首次调用。每次使用新的输出目录，可用 `--output output/my_run` 指定。单组失败会留下 run.log 和错误，继续后续组合，最终返回非零退出码。
 
 | 文件 | 统计口径 |
 |---|---|

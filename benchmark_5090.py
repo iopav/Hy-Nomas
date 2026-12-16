@@ -122,13 +122,15 @@ def plan(args, root):
         label = f"{h}x{w}_{rollout}_{'sparse' if sparse else 'dense'}"
         for phase in args.passes:
             path = root / label / phase
+            if sparse and rollout == "chunk_ar":
+                yield label, phase, path, rollout, sparse, None
+                continue
             options = {
                 "inference.video_size": f"[{h},{w}]", "inference.rollout_type": rollout,
                 "inference.inference_chunk_size": args.chunk_size if rollout == "chunk_ar" else 0,
                 "inference.pad_segment_to_chunk_size": False,
                 "inference.seg_ar_segment_vae_decode": False,
                 "inference.sparse_attention.enabled": sparse,
-                "inference.sparse_attention.route_refresh_steps": "[]",
                 "inference.sparse_attention.router_mode": "triton_bf16",
                 "inference.sparse_attention.flex_sparse_layout": "compact",
                 "inference.sparse_attention.memory_efficient": True,
@@ -166,7 +168,10 @@ def main():
     root = args.output
     jobs = list(plan(args, root))
     if args.dry_run:
-        for _, phase, _, _, _, cmd in jobs:
+        for label, phase, _, _, _, cmd in jobs:
+            if cmd is None:
+                print(f"# UNSUPPORTED {label} {phase}")
+                continue
             print(f"HY_GRID_PASS={phase} HY_GRID_WARMUP={int(not args.no_warmup)} {shlex.join(cmd)}")
         return 0
     if not Path(args.config).is_file():
@@ -186,6 +191,13 @@ def main():
     for i, (label, phase, path, rollout, sparse, cmd) in enumerate(jobs, 1):
         path.mkdir(parents=True)
         print(f"[{i}/{len(jobs)}] {path}", flush=True)
+        if cmd is None:
+            results.append(dict(case=label, phase=phase, status="UNSUPPORTED", folder=str(path),
+                                reason="Native sparse attention requires cache_txt=True"))
+            write_csv(root / "summary.csv", results)
+            if phase == "speed":
+                write_csv(root / "fps.csv", [r for r in results if r["phase"] == "speed"])
+            continue
         env["HY_GRID_PASS"] = phase
         settings = {k: env[k] for k in ("CUDA_VISIBLE_DEVICES", "HY_GRID_WARMUP", "HY_GRID_PASS",
                                         "NCCL_SOCKET_IFNAME", "NCCL_IB_DISABLE")}
@@ -212,7 +224,7 @@ def main():
         if speeds:
             write_csv(root / "fps.csv", speeds)
     print(root / "summary.csv")
-    return int(any(row["status"] != "ok" for row in results))
+    return int(any(row["status"] == "failed" for row in results))
 
 
 if __name__ == "__main__":

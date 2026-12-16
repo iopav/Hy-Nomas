@@ -2266,13 +2266,7 @@ class CPTCausalInferencePipeline(BasePipeline):
                     seg_offs = intra_seg_txt_offsets_per_seg[seg_idx]
                     seg_wins = intra_seg_vid_windows_per_seg[seg_idx]
                     if seg_offs is not None and seg_wins is not None:
-                        # Action windows are segment-relative. Only the first
-                        # chunk has current text keys and consumes these windows.
-                        chunk_intra_windows = (
-                            [[a, min(b, chunk_latent_frames), action]
-                             for a, b, action in seg_wins if a < chunk_latent_frames]
-                            if is_chunk_ar else seg_wins
-                        )
+                        chunk_intra_windows = seg_wins
                         if do_camera_cfg:
                             chunk_intra_offsets = [None, None, seg_offs]
                         elif do_text_cfg:

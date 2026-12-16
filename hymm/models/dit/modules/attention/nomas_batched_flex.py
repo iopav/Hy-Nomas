@@ -15,7 +15,7 @@ def compiled_attention():
 
 
 def build_mask(selected, nq, nv, nhisttxt, ntxt, offsets, windows,
-               q_lengths, k_lengths, *, current_text_keys=True):
+               q_lengths, k_lengths):
     from torch.nn.attention.flex_attention import BlockMask
     h,lq,count=selected.shape; lk=len(k_lengths); device=selected.device
     if len(q_lengths)!=lq or sum(q_lengths)!=nq or sum(k_lengths)!=nv:
@@ -51,12 +51,8 @@ def build_mask(selected, nq, nv, nhisttxt, ntxt, offsets, windows,
     text_lengths=[offs[0]]+[b-a for a,b in zip(offs,offs[1:])]
     qt=torch.repeat_interleave(torch.arange(ng,device=device)+lq,torch.tensor(text_lengths,device=device))
     kt=torch.repeat_interleave(torch.arange(ng,device=device)+lk+1,torch.tensor(text_lengths,device=device))
-    if not current_text_keys:
-        if offsets is not None:
-            raise ValueError("Continuation reads have no current action keys")
-        kt = kt[:0]  # Text queries remain, their keys are already in history.
     qmap=torch.cat((qmap,qt)); kmap=torch.cat((kmap,torch.full((nhisttxt,),lk,device=device),kt))
-    qsize=nq+ntxt; ksize=nv+nhisttxt+kt.numel()
+    qsize=nq+ntxt; ksize=nv+nhisttxt+ntxt
     def mask_mod(b,head,qidx,kidx):
         # Flex evaluates padded tiles too: clamp indices before the final guard.
         return (qidx<qsize)&(kidx<ksize)&allowed[head,qmap[qidx.clamp(max=qsize-1)],kmap[kidx.clamp(max=ksize-1)]]
@@ -82,14 +78,13 @@ def build_mask(selected, nq, nv, nhisttxt, ntxt, offsets, windows,
 
 
 def attention(q,k,v,selected,nq,nv,nhisttxt,ntxt,offsets,windows,ranges_fn,stats,
-              *,q_lengths,k_lengths,current_text_keys=True):
+              *,q_lengths,k_lengths):
     if torch.is_grad_enabled(): raise RuntimeError('Sparse Flex is inference-only')
     if q.dtype!=torch.bfloat16 or k.dtype!=q.dtype or v.dtype!=q.dtype or not q.is_cuda:
         raise ValueError('Sparse Flex expects CUDA BF16 Q/K/V')
-    if q.shape!=(nq+ntxt,k.shape[1],128) or k.shape!=v.shape or k.shape[0]!=nv+nhisttxt+(ntxt if current_text_keys else 0):
+    if q.shape!=(nq+ntxt,k.shape[1],128) or k.shape!=v.shape or k.shape[0]!=nv+nhisttxt+ntxt:
         raise ValueError('Sparse Flex Q/K/V geometry mismatch')
-    mask,_,coarse=build_mask(selected,nq,nv,nhisttxt,ntxt,offsets,windows,q_lengths,k_lengths,
-                             current_text_keys=current_text_keys)
+    mask,_,coarse=build_mask(selected,nq,nv,nhisttxt,ntxt,offsets,windows,q_lengths,k_lengths)
     qq,kk,vv=(x.transpose(0,1).unsqueeze(0) for x in (q,k,v))
     out=compiled_attention()(qq,kk,vv,block_mask=mask,scale=q.shape[-1]**-.5,
         kernel_options={'ROWS_GUARANTEED_SAFE':False,'BLOCKS_ARE_CONTIGUOUS':False,'BLOCK_M':64,'BLOCK_N':64,'FORCE_USE_FLEX_ATTENTION':True})

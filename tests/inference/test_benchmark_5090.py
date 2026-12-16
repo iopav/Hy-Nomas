@@ -16,9 +16,12 @@ def test_plan(tmp_path):
     jobs = list(grid.plan(args, tmp_path))
     assert len({job[2] for job in jobs}) == 24
     for label, phase, path, mode, sparse, cmd in jobs:
+        if sparse and mode == "chunk_ar":
+            assert cmd is None
+            continue
         assert f"inference.rollout_type={mode}" in cmd
         assert "inference.sparse_attention.enabled=" + str(sparse).lower() in cmd
-        assert "inference.sparse_attention.route_refresh_steps=[]" in cmd
+        assert not any("route_refresh_steps" in arg for arg in cmd)
         assert "inference.profile_memory=" + str(phase == "modules").lower() in cmd
     args.overrides.append("inference.seed=1")
     with pytest.raises(ValueError):
@@ -39,59 +42,15 @@ def test_collect(tmp_path):
     p = dict(rollout="chunk_ar", height=704, width=1280, steps=8, seed=42,
              num_frames=41, input_boundaries=[0, 41], prompt_sha256="x", video_fps=24,
              generated_fps=30, total_seconds=41/30, peak_allocated_gib=12,
-             ranks=[dict(rank=i, sparse_calls=5, ar_chunk_ms=[100, 128]) for i in range(8)],
+             ranks=[dict(rank=i, sparse_calls=0, ar_chunk_ms=[100, 128]) for i in range(8)],
              chunks=[dict(segment=0, segment_latents=11, chunk_latents=n, tokens_per_latent=880,
                           video_tokens=n*880, q_slots=n*880+10, kv_slots=9690) for n in (5, 6)])
     (tmp_path / "video.performance.json").write_text(json.dumps(p))
-    row = grid.collect(tmp_path, "speed", "chunk_ar", True, 8)
+    row = grid.collect(tmp_path, "speed", "chunk_ar", False, 8)
     assert row["actual_hw"] == "704x1280" and row["realtime_ratio"] == 1.25
     assert row["chunk_latents"] == "[5, 6]"
     with pytest.raises(ValueError, match="Sparse"):
-        grid.collect(tmp_path, "speed", "chunk_ar", False, 8)
-
-
-def test_continuation_cache_and_mask(monkeypatch):
-    # Import the two kernels independently of optional FA2. Evaluate the real
-    # Flex mask on CPU with all video tiles selected, against dense attention.
-    import types
-    package = types.ModuleType("test_grid_attention")
-    package.__path__ = [str(Path("hymm/models/dit/modules/attention").resolve())]
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    from test_grid_attention import nomas_cache_sparse as sparse, nomas_batched_flex as flex
-
-    def reference(q, k, v, selected, nq, nv, nhisttxt, ntxt, offsets, windows, *args, **kwargs):
-        _, mask, _ = flex.build_mask(selected, nq, nv, nhisttxt, ntxt, offsets, windows, **kwargs)
-        allowed = mask(0, 0, torch.arange(len(q))[:, None], torch.arange(len(k))[None, :])
-        assert allowed.all()
-        return torch.nn.functional.scaled_dot_product_attention(
-            q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)).transpose(0, 1)
-
-    monkeypatch.setattr(flex, "attention", reference)
-    cache = {}
-    config = dict(memory_efficient=True, selection_scope="global_fraction", router_mode="torch_reference",
-                  global_keep_fraction=1.0)
-    with torch.no_grad():
-        for i, (prefix, first, write) in enumerate([(0, True, True), (6, False, False),
-                                                    (6, False, True), (10, False, False)]):
-            length = prefix + 4 + (2 if first or write else 0)
-            q = torch.randn(1, 6, 1, 128)
-            k = torch.randn(1, length, 1, 128)
-            v = torch.randn_like(k)
-            result = sparse.cache_sparse_attention(
-                q, k, v, torch.ones(1, length, dtype=torch.bool), torch.ones(1, 2, dtype=torch.bool),
-                cache, prefix, write, first, dict(config=config, grid=(1, 2, 2), time_start=i,
-                                                 layer=1, backend="flex", dense=True))
-            expected = torch.nn.functional.scaled_dot_product_attention(
-                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
-            torch.testing.assert_close(result, expected)
-    assert [record.end for record in cache["sparse_video"]] == [6, 10]
-    # With only the second video tile selected, video still sees history text.
-    # Text queries attend both video tiles and the single cached text block.
-    _, mask, _ = flex.build_mask(torch.tensor([[[1]]]), 2, 4, 1, 1, None, [],
-                                 [2], [2, 2], current_text_keys=False)
-    actual = mask(0, 0, torch.arange(3)[:, None], torch.arange(6)[None, :])
-    assert actual.tolist() == [[False, False, True, True, True, False]] * 2 + [
-        [True, True, True, True, True, False]]
+        grid.collect(tmp_path, "speed", "chunk_ar", True, 8)
 
 
 def test_rank_trace(tmp_path):
@@ -146,5 +105,9 @@ def test_serial_grid_with_simulated_ranks(tmp_path, monkeypatch):
     assert grid.main() == 0
     for name, count in (("summary", 24), ("fps", 8)):
         with (root / f"{name}.csv").open(encoding="utf-8-sig") as f:
-            assert len(list(csv.DictReader(f))) == count
-    assert len(list(root.rglob("communication.csv"))) == len(list(root.rglob("rank_timings.md"))) == 8
+            rows = list(csv.DictReader(f))
+            assert len(rows) == count
+            for row in rows:
+                expected = "UNSUPPORTED" if row["case"].endswith("chunk_ar_sparse") else "ok"
+                assert row["status"] == expected
+    assert len(list(root.rglob("communication.csv"))) == len(list(root.rglob("rank_timings.md"))) == 6
