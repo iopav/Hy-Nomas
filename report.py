@@ -250,7 +250,7 @@ def display(value):
     return escape(str(value))
 
 
-def table(title, subtitle, rows, columns):
+def table(title, subtitle, rows, columns, *, peak_q=None):
     head = "".join(f"<th>{label}</th>" for _, label in columns)
     body = []
     for row in rows:
@@ -264,11 +264,255 @@ def table(title, subtitle, rows, columns):
                 style = "good"
             elif field == "notes":
                 style = "note"
+            elif field == "q_slots" and peak_q and value == str(peak_q):
+                style = "peak"
             cells.append(f'<td class="{style}">{display(value)}</td>')
-        body.append(f'<tr data-res="{row["resolution"]}">' + "".join(cells) + "</tr>")
+        body.append(f'<tr data-res="{display(row.get("resolution"))}">' + "".join(cells) + "</tr>")
     return (f"<section><h2>{title}</h2><p>{subtitle}</p>" +
             (f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
              if body else "<p>没有符合条件的记录。</p>") + "</section>")
+
+
+def detail_csv(path, required):
+    try:
+        data = list(read_csv(path))
+        if not data or any(None in r or not all(r.get(k) for k in required) for r in data):
+            raise ValueError("表格为空或字段不完整")
+        return data, ""
+    except IO_ERRORS as exc:
+        return [], f"{path.name} 缺失或不可读" if isinstance(exc, OSError) else f"{path.name} 数据不完整"
+
+
+def read_metrics(folder, suffix):
+    path = next(folder.rglob(suffix), None)
+    if path:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except IO_ERRORS:
+            pass
+    return {}
+
+
+def duration_ms(text):
+    match = re.fullmatch(r"([\d.]+)(ns|us|µs|μs|ms|s)", text)
+    if not match:
+        raise ValueError("unknown profiler unit")
+    return number(match[1]) * {"ns": 1e-6, "us": .001, "µs": .001, "μs": .001,
+                               "ms": 1, "s": 1000}[match[2]]
+
+
+def operator_rows(raw, kind):
+    # The profiler uses fixed-width columns, including names containing spaces.
+    lines = raw.splitlines()
+    device = kind.upper()
+    for i, line in enumerate(lines):
+        if "Self CPU" in line and "# of Calls" in line and i:
+            spans = [m.span() for m in re.finditer(r"-{3,}", lines[i-1])]
+            break
+    else:
+        return []
+    # "CUDA time avg" can overrun its 12-character header and shift "# of Calls".
+    # The data rows still follow the ruler and the call count is the last column.
+    keys = [line[a:b].strip() for a, b in spans]
+    if not keys or not line.rstrip().endswith("# of Calls"):
+        return []
+    keys[-1] = "# of Calls"
+    rows = []
+    for line in lines[i+2:]:
+        if line.lstrip().startswith("---"):
+            break
+        fields = dict(zip(keys, (line[a:b].strip() for a, b in spans)))
+        try:
+            cost = duration_ms(fields["Self " + device])
+            calls = int(fields["# of Calls"])
+            if calls <= 0 or cost <= 0:
+                continue
+            rows.append(dict(name=fields["Name"], cost=cost, calls=calls,
+                             pct=fields.get("Self " + device + " %"),
+                             total=duration_ms(fields[device + " total"]), avg=cost * 1000 / calls))
+        except (KeyError, ValueError):
+            continue
+    return rows
+
+
+def top_table(title, data, columns, note):
+    if not data:
+        return f"<h3>{title}</h3><p>无可用记录</p>"
+    ordered = sorted(data, key=lambda r: r["cost"], reverse=True)[:10]
+    peak = ordered[0]["cost"]
+    rows = []
+    for pos, item in enumerate(ordered, 1):
+        values = []
+        for key, _ in columns:
+            val = item.get(key)
+            if isinstance(val, float):
+                val = f"{val:.6f}".rstrip("0").rstrip(".")
+            values.append(f"<td>{display(val)}</td>")
+        width = 100 * item["cost"] / peak if peak else 0
+        rows.append(f'<tr><td>{pos}</td><td class="bar" style="--bar:{width:.2f}%">'
+                    + display(item["name"]) + "</td>" + "".join(values) + "</tr>")
+    head = "".join(f"<th>{label}</th>" for _, label in columns)
+    return (f'<h3>{title}</h3><p>{note}</p><div class="scroll"><table><thead><tr>'
+            f'<th>#</th><th>名称</th>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def rank_top(folder, rank, stages, comm, metrics):
+    modules = []
+    for r in stages:
+        if r["rank"] != str(rank) or r["stage"] == "unattributed_and_instrumentation":
+            continue
+        try:
+            cost = number(r["exclusive_s"]) * 1000
+            calls = int(r["calls"])
+            if calls > 0:
+                modules.append(dict(name=r["stage"], cost=cost, calls=calls, avg=cost * 1000 / calls,
+                                    pct=number(r["exclusive_pct"]), total=number(r["inclusive_s"]) * 1000))
+        except IO_ERRORS:
+            continue
+    fields = [("cost", "独占 ms"), ("pct", "独占 %"), ("calls", "次数"),
+              ("avg", "单次独占 μs"), ("total", "包含子项 ms")]
+    html = top_table("模块耗时 Top 10", modules, fields,
+                     "按独占墙钟时间排序，包含同步等待。未归因时间不参与排名。")
+    for kind in ("cuda", "cpu"):
+        path = folder / "operators" / f"sample.rank{rank}.{kind}_self.txt"
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw = ""
+        items = operator_rows(raw, kind)
+        html += top_table(f"{kind.upper()} 算子 Top 10", items, fields,
+                          "按 Profiler Self 耗时排序，单次独占由累计值除以调用次数计算。占比沿用原表，不能相加推算整轮时间。")
+        if raw:
+            html += (f"<details><summary>展开 {kind.upper()} 原始算子表（最多 100 项）</summary>"
+                     f"<pre>{escape(raw)}</pre></details>")
+    for field, label, scale, unit, desc in (
+            ("nccl_kernel_sum_us", "NCCL Kernel", .001, "累计 ms", "同名 Kernel 累加，未扣除重叠。"),
+            ("c10d_calls", "c10d 通信调用", 1, "次数", "按 CPU 侧调用次数排序。")):
+        data = []
+        try:
+            counts = json.loads(comm.get(field) or "{}")
+            if isinstance(counts, dict):
+                data = [dict(name=k, cost=number(v) * scale) for k, v in counts.items()]
+        except IO_ERRORS:
+            pass
+        html += top_table(label + " Top 10", data, [("cost", unit)], desc)
+    peaks = []
+    timings = metrics.get("timings")
+    if isinstance(timings, dict):
+        for name, stage in timings.items():
+            try:
+                peaks.append(dict(name=name, cost=number(stage["peak_allocated_bytes"]) / 2**30,
+                                  reserved=number(stage["peak_reserved_bytes"]) / 2**30))
+            except IO_ERRORS:
+                continue
+    html += top_table("阶段显存峰值 Top 10", peaks, [("cost","已分配 GiB"), ("reserved","已保留 GiB")],
+                      "按模块运行时的本卡显存峰值排序，包含已经驻留的模型与缓存，不能视为模块新增显存。")
+    return html
+
+
+def rank_details(folder, row, world):
+    if all(row[p] == "无记录" for p in PHASES):
+        return ""
+    stages, _ = detail_csv(folder / "modules/rank_stages.csv", ["rank", "stage"])
+    comm, _ = detail_csv(folder / "operators/communication.csv", ["rank"])
+    comm = {item["rank"]: item for item in comm}
+    timings, offloads, panels, options = [], [], [], []
+    default = row.get("module_rank", 0)
+    for rank in range(world):
+        speed = read_metrics(folder / "speed", f"*.metrics.rank{rank}.json")
+        metrics = read_metrics(folder / "modules", f"*.metrics.rank{rank}.json")
+        load = read_metrics(folder / "speed", f"model_load.rank{rank}.json")
+        offload = read_metrics(folder / "speed", f"*.offload.rank{rank}.json")
+        timings.append(dict(speed, rank=rank, load_s=load.get("total_seconds"),
+                            load_gib=load.get("peak_allocated_gib"), modules_s=metrics.get("total_seconds")))
+        for model in ("text_encoder", "dit", "pixelumm"):
+            stats = offload.get(model)
+            if isinstance(stats, dict):
+                offloads.append(dict(stats, model=model, rank=rank,
+                                     h2d=stats.get("gpu_transfers", stats.get("gpu_restores")),
+                                     calls=stats.get("completed_calls", stats.get("completed_phases"))))
+        options.append(f'<option value="{rank}"{" selected" if rank == default else ""}>Rank {rank}</option>')
+        panels.append(f'<div data-rank="{rank}"{"" if rank == default else " hidden"}>'
+                      + rank_top(folder, rank, stages, comm.get(str(rank), {}), metrics) + "</div>")
+    html = ('<section class="ranking"><label>逐卡 Top 10　<select class="rank-select">'
+            + "".join(options) + "</select></label>"
+            "<p>默认选 modules 总时间最长的卡，缺失时选 Rank 0。条形长度相对本表第一名。"
+            "模块、算子、通信来自不同测量口径，失败轮次的残留数据仅供排查。</p>"
+            + "".join(panels) + "</section>")
+    html += table("逐卡速度与显存", "加载和测速分别计时。设备占用仅在阶段边界采样，可能包含其他进程。",
+                  timings, [("rank","Rank"), ("gpu","设备"), ("load_s","加载 s"), ("load_gib","加载峰值 GiB"),
+                            ("total_seconds","测速 s"), ("peak_allocated_gib","已分配峰值 GiB"),
+                            ("peak_reserved_gib","已保留峰值 GiB"), ("device_used_boundary_peak_gib","设备占用 GiB"),
+                            ("modules_s","模块轮 s"), ("sparse_calls","稀疏调用")])
+    if offloads:
+        html += table("CPU 卸载明细", "取自 speed 的卸载快照。计数可能包含预热，未提供的字段留空。",
+                      offloads, [("rank","Rank"), ("model","模型"), ("policy","策略"), ("calls","完成次数"),
+                                 ("h2d","搬入 GPU"), ("cpu_transfers","卸到 CPU"), ("transfer_seconds","累计搬运 s"),
+                                 ("sharded_parameters","分片参数数")])
+    return html
+
+
+def case_detail(root, row, pairs):
+    folder = root / row["case"]
+    world = row["sp"] * row["tp"]
+    cards = [("generated_fps", "生成 FPS"), ("realtime_ratio", "实时倍率"),
+             ("peak_allocated_gib", "峰值显存 GiB"), ("max_q_slots", "最大 Q 位置"),
+             ("max_kv_slots", "最大 KV 位置")]
+    html = f'<h2>#{row["id"]}　{row["resolution"]} · {escape(row["config"])}</h2>'
+    html += "<header>" + "".join(f"<article>{label}<strong>{display(row.get(k))}</strong></article>"
+                                  for k, label in cards) + "</header>"
+    html += table("运行状态", "目录 " + escape(row["case"]), [row],
+                  [("speed", "测速"), ("modules", "模块"), ("operators", "算子与通信"), ("notes", "诊断")])
+    html += table("配置与生成结果", "文本和 VAE 的 1 表示开启 CPU 卸载。首帧从 AR 开始计时。空值表示没有记录。",
+                  [row], [("actual_hw","实际尺寸"), ("seed","Seed"), ("steps","去噪步数"), ("frames","输出帧"),
+                          ("playback_fps","播放 FPS"), ("seconds","总秒数"), ("first_frame_ar_s","首帧 s"),
+                          ("blocking_decode_s","阻塞解码 s"), ("segments","段数"), ("chunks","块数"),
+                          ("tokens_per_latent","每 latent 的 Token"), ("overlap","Tile 重叠 px")])
+    html += (f'<section><h2>序列长度</h2><p>Segment latent 长度　{display(row.get("segment_latents"))}</p>'
+             f'<p>Chunk latent 长度　{display(row.get("chunk_latents"))}</p>'
+             f'<p>输入哈希　{display(row.get("prompt_sha256"))}</p></section>')
+    html += rank_details(folder, row, world)
+    ranks = [(f"rank{i}_ar_ms", f"R{i} ms") for i in range(world)]
+    sections = [
+        ("speed", "segments.csv", "Segment 明细", "长度以 latent 帧计。右侧为每张卡的段内 AR 累计毫秒数。",
+         [("segment","段"), ("latents","长度"), ("input_frames","输入帧"), ("chunks","块数"),
+          ("video_tokens","视频 Token"), *ranks]),
+        ("speed", "chunks.csv", "Chunk 明细", "高亮为最大 Q。Q = 视频 Token + 文本槽位，有效 Q 扣除文本填充。"
+         "历史缓存计入 KV。长度为全局逻辑值。流式 AR 时间包含分段解码。",
+         [("segment","段"), ("chunk","块"), ("chunk_latents","长度"), ("video_tokens","视频 Token"),
+          ("text_slots","文本槽位"), ("valid_text_tokens","有效文本"), ("q_slots","Q"), ("valid_q_tokens","有效 Q"),
+          ("history_slots","历史"), ("kv_slots","KV"), ("start_latent","起点"), ("end_latent","终点"), *ranks]),
+        ("modules", "rank_stages.csv", "逐卡模块耗时", "包含时间覆盖子阶段，独占时间已扣除子阶段。显存为本卡样本峰值。",
+         [("rank","Rank"), ("stage","阶段"), ("calls","次数"), ("inclusive_s","包含 s"),
+          ("exclusive_s","独占 s"), ("exclusive_pct","独占 %"), ("rank_total_s","样本 s"),
+          ("rank_peak_allocated_gib","峰值 GiB")]),
+        ("operators", "communication.csv", "逐卡 GPU 通信", "时间单位为毫秒。SP 发送量不覆盖 TP。仅通信时间不等于可消除的延迟。",
+         [("rank","Rank"), ("kernel_union_ms","忙碌"), ("nccl_kernel_count","NCCL 次数"), ("nccl_union_ms","NCCL"),
+          ("overlap_other_kernels_ms","重叠"), ("nccl_only_ms","仅通信"), ("nccl_pct_kernel_busy","忙碌占比 %"),
+          ("sp_all_to_all_calls","SP 次数"), ("sp_all_to_all_send_bytes","SP 发送字节")])]
+    for phase, name, title, hint, columns in sections:
+        data, warning = detail_csv(folder / phase / name, [columns[0][0], columns[1][0]])
+        if row[phase] != "ok":
+            hint = f"本轮状态为 {display(row[phase])}，已有数据仅供排查。 " + hint
+        if warning:
+            html += f"<section><h2>{title}</h2><p>{hint}</p><p>{warning}</p></section>"
+            continue
+        for item in data:
+            for key, _ in columns:
+                if key.endswith(("_s", "_ms", "_pct", "_gib")) and item.get(key):
+                    try:
+                        item[key] = f"{number(item[key]):.5f}".rstrip("0").rstrip(".")
+                    except ValueError:
+                        item[key] = None
+        html += table(title, hint, data, columns, peak_q=row.get("max_q_slots"))
+    related = [p for p in pairs if row["case"] in (p["baseline_case"], p["target_case"])]
+    html += table("本组参与的对照", "加速比 = 目标 FPS ÷ 基准 FPS，显存差 = 目标减基准。",
+                  related, [("comparison","变量"), ("baseline","基准"), ("target","目标"),
+                            ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比"),
+                            ("delta_gib","显存差 GiB"), ("status","可比性")])
+    return html
 
 
 def render(root, rows, pairs, warnings):
@@ -301,7 +545,25 @@ font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}td,th{padd
 th{background:#233d56;color:white;position:sticky;top:0}tr:hover{background:#f0f7ff}.good{color:#007362;background:#e6f6ee}
 .warn{color:#923809;background:#fff1dd}.note{white-space:normal;text-align:left;min-width:290px;overflow-wrap:anywhere}
 select{font:inherit;padding:5px;margin:15px 0}td:first-child{font-weight:bold;position:sticky;left:0;background:white}
+nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0;padding:12px 16px;background:#dce9f3;border-radius:12px}
+nav select{flex:1;min-width:170px;max-width:100%;margin:0;padding:9px;border:1px solid #acc4d8;border-radius:6px}
+button{background:#233d56;color:white;border:0;border-radius:6px;padding:10px 14px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}.peak{background:#baeee0;color:#064c40;font-weight:700}
+details{padding:8px;border-top:1px solid #dde5ee}summary{cursor:pointer}pre{overflow:auto;background:#f2f5f9;padding:12px}
+#detail p{overflow-wrap:anywhere}th{z-index:1}#detail td:first-child{text-align:left}
+.ranking h3{margin:24px 0 4px}.ranking label{font-size:19px;font-weight:700}
+.ranking .bar{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:160px;max-width:510px;
+background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
+.ranking label{display:block;position:sticky;top:0;background:white;z-index:2}
+.ranking select{margin:8px 0}.ranking details{margin-top:10px}
+@media(max-width:650px){nav select{flex-basis:100%}article{min-width:100px}strong{font-size:21px}section{padding:12px}}
 </style><body><h1>Hy-Nomas · 离线推理实验</h1>"""
+    choices = "".join(f'<option value="case-{i}">#{r["id"]} · {r["resolution"]} · {escape(r["config"])}'
+                      f' · 测速 {display(r["speed"])}</option>' for i, r in enumerate(rows))
+    page += ('<nav><label for="case-select">选择 Case</label><select id="case-select">'
+             '<option value="">全部实验概览</option>' + choices + '</select>'
+             '<button id="prev" disabled>上一组</button><button id="next">下一组</button>'
+             '<button id="home" disabled>返回概览</button></nav><main id="overview">')
     page += (f'<p>{escape(root.name)} · {datetime.now():%Y-%m-%d %H:%M} · {len(rows)} 组 · '
              f'{len(valid)} 组测速成功 · {sum(all(r[p]=="ok" for p in PHASES) for r in rows)} 组三轮可读</p>'
              f'<header>{"".join(cards)}</header>')
@@ -311,7 +573,8 @@ select{font:inherit;padding:5px;margin:15px 0}td:first-child{font-weight:bold;po
                   sorted(rows, key=lambda r: (-r["height"], -r.get("generated_fps", 0))),
                   ids + [("config","配置"), ("speed","测速"), ("actual_hw","实际尺寸"), ("generated_fps","FPS"),
                          ("realtime_ratio","实时倍率"), ("peak_allocated_gib","峰值 GiB"), ("seconds","秒"),
-                         ("first_frame_ar_s","首帧 s"), ("blocking_decode_s","阻塞解码 s"), ("max_kv_slots","最大 KV")])
+                         ("first_frame_ar_s","首帧 s"), ("blocking_decode_s","阻塞解码 s"),
+                         ("max_q_slots","最大 Q"), ("max_kv_slots","最大 KV")])
     page += table("02　需要核查的轮次", "无记录可能是仅测速或尚未启动。未完成可能仍在运行。错误分类来自日志末尾和汇总信息，请核对 实验名/轮次/run.log。",
                   bad, ids + [("speed","speed"), ("modules","modules"), ("operators","operators"), ("notes","诊断与缺失"), ("case","实验名")])
     page += table("03　成对比较", "加速比为目标 FPS ÷ 基准 FPS，显存差为目标减基准。负显存差表示节省显存。仅使用成功且输入签名匹配的 speed。",
@@ -325,9 +588,38 @@ select{font:inherit;padding:5px;margin:15px 0}td:first-child{font-weight:bold;po
                   [r for r in rows if r["operators"] == "ok"], ids + [("avg_nccl_union_ms","NCCL"),
                   ("avg_overlap_other_kernels_ms","重叠"), ("avg_nccl_only_ms","仅通信"), ("avg_nccl_pct_kernel_busy","忙碌占比 %"),
                   ("nccl_only_max_ms","最大仅通信"), ("nccl_rank","对应 Rank"), ("avg_sp_send_gib","每卡 SP 发送 GiB")])
-    return page + """<script>document.getElementById('res').onchange=function(){
-    document.querySelectorAll('tbody tr').forEach(r=>r.hidden=!!this.value&&r.dataset.res!==this.value)
-    }</script></body></html>"""
+    page += '</main><main id="detail" hidden></main>'
+    page += "".join(f'<template id="case-{i}">{case_detail(root, r, pairs)}</template>'
+                    for i, r in enumerate(rows))
+    return page + """<script>
+    const byId = id => document.getElementById(id);
+    const picker = byId('case-select'), detail = byId('detail');
+    function show(index) {
+        picker.selectedIndex = index;
+        byId('overview').hidden = index !== 0;
+        detail.hidden = index === 0;
+        detail.replaceChildren();
+        if (index) detail.append(byId(picker.value).content.cloneNode(true));
+        byId('home').disabled = !index;
+        byId('prev').disabled = index <= 1;
+        byId('next').disabled = index === picker.options.length - 1;
+    }
+    picker.onchange = () => show(picker.selectedIndex);
+    detail.addEventListener('change', event => {
+        if (event.target.matches('.rank-select')) {
+            detail.querySelectorAll('[data-rank]').forEach(panel => {
+                panel.hidden = panel.dataset.rank !== event.target.value;
+            });
+        }
+    });
+    byId('prev').onclick = () => show(picker.selectedIndex - 1);
+    byId('next').onclick = () => show(picker.selectedIndex + 1);
+    byId('home').onclick = () => show(0);
+    byId('res').onchange = function() {
+        document.querySelectorAll('#overview tbody tr').forEach(r=>r.hidden=!!this.value&&r.dataset.res!==this.value);
+    };
+    show(picker.selectedIndex);
+    </script></body></html>"""
 
 
 def export(root):

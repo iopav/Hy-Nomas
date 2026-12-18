@@ -89,3 +89,54 @@ def test_all_failed(tmp_path):
 def test_wrong_directory(tmp_path):
     with pytest.raises(ValueError):
         report.export(tmp_path)
+
+
+def test_case_detail(tmp_path):
+    a, b = list(bench2.matrix("all", 0))[:2]
+    bench2.write_csv(tmp_path / "summary.csv", [
+        speed(a, max_q_slots=26656, max_kv_slots=53312),
+        dict(case=a.label, phase="operators", status="failed", error="CUDA out of memory"),
+        dict(case=b.label, phase="speed", status="failed", error="SIGKILL")])
+    folder = tmp_path / a.label / "speed"
+    folder.mkdir(parents=True)
+    bench2.write_csv(folder / "segments.csv", [dict(segment=0, latents=30, chunks=1)])
+    bench2.write_csv(folder / "chunks.csv", [
+        dict(segment=0, chunk=0, video_tokens=26400, text_slots=256, valid_text_tokens=120,
+             q_slots=26656, valid_q_tokens=26520, kv_slots=26656, rank0_ar_ms=15.12345)])
+    op = folder.parent / "operators"
+    op.mkdir()
+    (op / "sample.rank0.cuda_self.txt").write_text("aten::mm <script>alert(1)</script>")
+    report.export(tmp_path)
+    page = (tmp_path / "report" / "index.html").read_text(encoding="utf-8")
+    assert 'id="case-select"' in page and page.count("<template ") == 2
+    first, second = page.split('<template id="case-')[1:]
+    assert '<td class="peak">26656</td>' in first and '26520' in first
+    assert '15.12345' in first and 'aten::mm &lt;script&gt;' in first
+    assert 'OOM' in first and '进程终止' in second and '26520' not in second
+
+
+def test_profiler_top10(tmp_path):
+    headings = ["Name", "Self CPU %", "Self CPU", "CPU total %", "CPU total", "CPU time avg",
+                "Self CUDA", "Self CUDA %", "CUDA total", "CUDA time avg", "# of Calls"]
+    def line(values):
+        return "  ".join(f"{v:>{width}}" for v, width in zip(values, [40] + [12] * 10))
+    ruler = line(["-" * 40] + ["-" * 12] * 10)
+    lines = [ruler, line(headings), ruler]
+    for i in range(1, 13):
+        lines.append(line([f"CUDA op {i:02}", "3.1%", "1.2s", "5%", "2s", "1s", f"{i}us",
+                           "0.05%", "20us", "10us", "2"]))
+    raw = "\n".join(lines + [ruler])
+    assert report.operator_rows(raw, "cpu")[0]["cost"] == 1200
+    assert report.operator_rows(raw, "cuda")[0]["avg"] == .5
+    (tmp_path / "operators").mkdir()
+    (tmp_path / "operators/sample.rank1.cuda_self.txt").write_text(raw)
+    html = report.rank_top(tmp_path, 1, [dict(rank="1", stage="denoise", exclusive_s="1",
+                           calls="5", exclusive_pct="50", inclusive_s="2")],
+                           {"nccl_kernel_sum_us": '{"ncclKernel": 2300}', "c10d_calls": '{"send": 7}'},
+                           {"timings": {"cache_write": {"peak_allocated_bytes": 2**30,
+                                                         "peak_reserved_bytes": 2**31}}})
+    ranked, original = html.split("<details>", 1)
+    assert "CUDA op 01" not in ranked and "CUDA op 01" in original
+    assert ranked.index("CUDA op 12") < ranked.index("CUDA op 03")
+    assert "denoise" in ranked and "ncclKernel" in html and "cache_write" in html
+    assert "2.3</td>" in html and "send" in html
