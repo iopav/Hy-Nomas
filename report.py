@@ -1,4 +1,4 @@
-"""Summarize a bench2 run offline: python report.py output/b2"""
+"""Summarize a bench2 or bench3 run offline: python report.py output/b3"""
 import argparse
 from collections import Counter, defaultdict
 import csv
@@ -12,6 +12,7 @@ import re
 from statistics import mean
 
 import bench2
+from bench3 import QuantCase
 
 PHASES = ("speed", "modules", "operators")
 SIGNATURE = ("actual_hw", "prompt_sha256", "seed", "steps", "frames", "playback_fps",
@@ -39,7 +40,7 @@ def number(value):
 
 def load_run(root):
     rows, warnings = {}, []
-    manifest = root / "bench2.json"
+    manifest = root / ("bench3.json" if (root / "bench3.json").exists() else "bench2.json")
     settings = {}
     if manifest.exists():
         try:
@@ -48,7 +49,7 @@ def load_run(root):
                 raise ValueError("无效配置")
         except IO_ERRORS as e:
             settings = {}
-            warnings.append(f"bench2.json 读取失败 {e}")
+            warnings.append(f"{manifest.name} 读取失败 {e}")
     for name in ("fps.csv", "summary.csv"):
         path = root / name
         if not path.exists():
@@ -63,22 +64,32 @@ def load_run(root):
         except IO_ERRORS as e:
             warnings.append(f"{name} 读取不完整 {e}")
     tile = int(settings.get("tile", 0))
-    all_cases = list(bench2.matrix("all", tile))
+    observed = {k[0] for k in rows} | {p.name for p in root.glob("*_dit-*_tile*") if p.is_dir()}
+    quant = manifest.name == "bench3.json" or any("_w-" in label for label in observed)
+    make_matrix = QuantCase.matrix if quant else bench2.matrix
+    all_cases = list(make_matrix("all", tile))
     numbers = {c.label: i for i, c in enumerate(all_cases, 1)}
     cases = {}
     if settings:
         if settings.get("case") is not None:
             i = int(settings["case"])
             if not 1 <= i <= len(all_cases):
-                raise ValueError("bench2.json 的编号超出范围")
+                raise ValueError(f"{manifest.name} 的编号超出范围")
             c = all_cases[i-1]
             cases[c.label] = c
         else:
-            cases = {c.label: c for c in bench2.matrix(settings.get("suite", "all"), tile)}
+            cases = {c.label: c for c in make_matrix(settings.get("suite", "all"), tile)}
     else:
-        warnings.append("无有效 bench2.json，仅列出已发现的配置，无法确定原计划范围。")
-    observed = {k[0] for k in rows} | {p.name for p in root.glob("*_dit-*_tile*") if p.is_dir()}
+        warnings.append("无有效实验清单，仅列出已发现的配置，无法确定原计划范围。")
     for label in sorted(observed - cases.keys()):
+        if quant:
+            match = re.search(r"_tile(\d+)_w-", label)
+            known = {c.label: c for c in QuantCase.matrix(tile=int(match[1]))} if match else {}
+            if label in known:
+                cases[label] = known[label]
+            else:
+                warnings.append(f"忽略未知配置 {label}")
+            continue
         m = re.fullmatch(r"(\d+)x(\d+)_sp(\d+)_tp(\d+)_stream([01])_text([01])_dit-(phase|decode|off)_vae([01])_tile(\d+)", label)
         if not m:
             warnings.append(f"忽略未知配置 {label}")
@@ -87,7 +98,13 @@ def load_run(root):
         cases[label] = bench2.Case(int(h), int(w), int(size), stream == "1", text == "1",
                                    dit, vae == "1", int(sp), int(tp))
     if not cases:
-        raise ValueError("找不到 bench2 配置，请指定包含 bench2.json 或 summary.csv 的结果目录")
+        raise ValueError("找不到实验配置，请指定 bench2 或 bench3 的结果目录")
+    if quant:
+        for label, case in cases.items():
+            saved = rows.get((label, "speed"), {})
+            cases[label] = replace(case, history=settings.get("history") or saved.get("history") or "full",
+                                   past_frames=settings.get("past_frames") or saved.get("past_frames") or None,
+                                   gamma=settings.get("gamma") or saved.get("gamma") or None)
     return sorted(cases.values(), key=lambda c: numbers.get(c.label, 999)), numbers, rows, warnings
 
 
@@ -200,6 +217,32 @@ def summarize(root, case, num, records):
         out[phase] = status
     if case.tp > 1:
         out.pop("avg_sp_send_gib", None)
+    if isinstance(case, QuantCase) and out["speed"] == "ok" and (case.kv_precision == "int8" or case.history != "full"):
+        audits = [read_metrics(root / case.label / "speed", f"*.kv.rank{i}.json") for i in range(case.sp)]
+        if case.kv_precision == "int8":
+            count = sum(bool(a.get("int8_kv") and a.get("kv_storage_format") == "int8") for a in audits)
+            out["kv_int8_verified_ranks"] = count
+            if count != case.sp:
+                notes.append(f"INT8 KV 审计仅确认 {count}/{case.sp} 卡")
+        if all(audits):
+            try:
+                out["max_gpu_kv_storage_gib"] = max(number(a["gpu_kv_storage_bytes"]) for a in audits) / 2**30
+            except IO_ERRORS:
+                notes.append("KV 存储字节缺失")
+        if case.history != "full":
+            verified = [a for a in audits if a.get("history_sampling") == case.history]
+            out["history_verified_ranks"] = len(verified)
+            if len(verified) != case.sp:
+                notes.append(f"历史策略审计仅确认 {len(verified)}/{case.sp} 卡")
+            elif case.history != "recent":
+                try:
+                    out["cpu_archive_gib_sum"] = sum(number(a["cpu_archive_bytes"]) for a in audits) / 2**30
+                    out["history_total_frames"] = audits[0]["history_total_frames"]
+                    out["history_frame_ids"] = json.dumps(audits[0]["history_frame_ids"])
+                    if any(a.get("history_frame_ids") != audits[0]["history_frame_ids"] for a in audits):
+                        notes.append("各卡采样帧不一致，汇总仅显示 Rank 0")
+                except IO_ERRORS:
+                    notes.append("CPU 归档或采样帧记录不完整")
     out["notes"] = " | ".join(notes)
     return out
 
@@ -209,6 +252,11 @@ def comparisons(cases, rows):
     pairs = []
     for c in cases:
         candidates = []
+        if isinstance(c, QuantCase):
+            if c.dit_precision == "int8":
+                candidates.append(("DiT 权重 BF16 → INT8", replace(c, dit_precision="bf16")))
+            if c.kv_precision == "int8":
+                candidates.append(("KV 缓存 BF16 → INT8", replace(c, kv_precision="bf16")))
         if c.stream:
             candidates.append(("开启 Streaming", replace(c, stream=False)))
         if not c.text_cpu:
@@ -219,7 +267,7 @@ def comparisons(cases, rows):
             candidates.append(("DiT phase → " + c.dit_cpu, replace(c, dit_cpu="phase")))
         if c.tp > 1:
             candidates.append((f"SP{c.tp} → TP{c.tp}", replace(c, sp=c.tp, tp=1)))
-        if c.tile:
+        if c.tile and not isinstance(c, QuantCase):
             candidates.append((f"Tile 0 → {c.tile}", replace(c, tile=0)))
         for name, base in candidates:
             if base not in rows:
@@ -228,6 +276,12 @@ def comparisons(cases, rows):
             pair = dict(comparison=name, resolution=b["resolution"], baseline=a["id"], target=b["id"],
                         baseline_fps=a.get("generated_fps"), target_fps=b.get("generated_fps"),
                         baseline_case=base.label, target_case=c.label)
+            if isinstance(c, QuantCase):
+                pair.update(history=c.history, past_frames=c.past_frames, gamma=c.gamma,
+                            baseline_dit=base.dit_precision, target_dit=c.dit_precision,
+                            baseline_kv=base.kv_precision, target_kv=c.kv_precision,
+                            baseline_stream=base.stream, target_stream=c.stream,
+                            baseline_offload=base.dit_cpu, target_offload=c.dit_cpu)
             if a["speed"] != "ok" or b["speed"] != "ok":
                 pair["status"] = f'{a["speed"]} → {b["speed"]}'
             elif any(a.get(k) in (None, "") or a.get(k) != b.get(k) for k in (*SIGNATURE, "overlap")):
@@ -422,6 +476,25 @@ def rank_details(folder, row, world):
     default = row.get("module_rank", 0)
     for rank in range(world):
         speed = read_metrics(folder / "speed", f"*.metrics.rank{rank}.json")
+        if "dit_precision" in row:
+            kv = read_metrics(folder / "speed", f"*.kv.rank{rank}.json")
+            speed["kv_format"] = kv.get("kv_storage_format")
+            speed["sampling"] = kv.get("history_sampling")
+            speed["selected_frames"] = kv.get("history_frame_ids") or None
+            speed["history_frames"] = kv.get("history_total_frames")
+            speed["updates"] = kv.get("history_updates")
+            try:
+                speed["archive_gib"] = number(kv["cpu_archive_bytes"]) / 2**30
+            except IO_ERRORS:
+                pass
+            try:
+                speed["dit_storage"] = sum(number(v) for v in speed["model_storage_bytes"]["dit"].values()) / 2**30
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass
+            try:
+                speed["kv_storage"] = number(kv["gpu_kv_storage_bytes"]) / 2**30
+            except IO_ERRORS:
+                pass
         metrics = read_metrics(folder / "modules", f"*.metrics.rank{rank}.json")
         load = read_metrics(folder / "speed", f"model_load.rank{rank}.json")
         offload = read_metrics(folder / "speed", f"*.offload.rank{rank}.json")
@@ -446,6 +519,15 @@ def rank_details(folder, row, world):
                             ("total_seconds","测速 s"), ("peak_allocated_gib","已分配峰值 GiB"),
                             ("peak_reserved_gib","已保留峰值 GiB"), ("device_used_boundary_peak_gib","设备占用 GiB"),
                             ("modules_s","模块轮 s"), ("sparse_calls","稀疏调用")])
+    if "dit_precision" in row:
+        if row["history"] != "full":
+            html += table("历史 KV 采样与归档", "展示生成结束前最后一次 KV 审计。帧 ID 是 latent 索引，recent 不保留完整归档。"
+                          "CPU 归档仅统计缓存载荷，不代表主机总内存。",
+                          timings, [("rank","Rank"), ("sampling","实际策略"), ("archive_gib","CPU 归档 GiB"),
+                                    ("history_frames","累计帧数"), ("updates","更新次数"), ("selected_frames","选中帧 ID")])
+        html += table("量化存储核对", "DiT 为本卡进程在 CPU 和 GPU 上的存储总和。KV 取自 speed 的逐卡审计，常规 BF16 可能没有审计文件。两项均非推理峰值。",
+                      timings, [("rank","Rank"), ("dit_storage","DiT 存储 GiB"),
+                                ("kv_format","实际 KV 格式"), ("kv_storage","GPU KV 存储 GiB")])
     if offloads:
         html += table("CPU 卸载明细", "取自 speed 的卸载快照。计数可能包含预热，未提供的字段留空。",
                       offloads, [("rank","Rank"), ("model","模型"), ("policy","策略"), ("calls","完成次数"),
@@ -532,6 +614,13 @@ def render(root, rows, pairs, warnings):
     for r in rows:
         r["config"] = (f'SP{r["sp"]} TP{r["tp"]} · ' + ("流式" if r["stream"] else "整片")
                        + f' · 文本{int(r["text_cpu"])} DiT {r["dit_cpu"]} VAE{int(r["vae_cpu"])} · Tile {r["tile"]}')
+        if "dit_precision" in r:
+            r["config"] = (f'权重 {r["dit_precision"].upper()} / KV {r["kv_precision"].upper()} · '
+                           + r["config"] + f' · 历史 {r["history"]}')
+            if r["past_frames"] is not None:
+                r["config"] += f' / {r["past_frames"]} 帧'
+            if r["gamma"] is not None:
+                r["config"] += f' / γ={r["gamma"]}'
     options = "".join(f"<option>{v}</option>" for v in dict.fromkeys(r["resolution"] for r in rows))
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Hy-Nomas 离线实验</title>
@@ -569,6 +658,15 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
              f'<header>{"".join(cards)}</header>')
     page += "".join(f'<p class="warn">{escape(w)}</p>' for w in dict.fromkeys(warnings))
     page += f'<label>表格按请求尺寸筛选 <select id="res"><option value="">全部</option>{options}</select></label>'
+    if "dit_precision" in rows[0]:
+        page += table("Bench3 · 量化实验", "精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
+                      "审计卡数来自实际 INT8 KV 记录，缺失值不代表零。所有组均为 SP8。",
+                      rows, ids + [("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
+                                   ("past_frames","帧预算"), ("gamma","γ"), ("history_verified_ranks","策略确认卡数"),
+                                   ("cpu_archive_gib_sum","CPU 归档合计 GiB"), ("stream","流式"),
+                                   ("dit_cpu","DiT 卸载"), ("speed","测速"), ("generated_fps","FPS"),
+                                   ("peak_allocated_gib","峰值 GiB"), ("kv_int8_verified_ranks","INT8 KV 确认卡数"),
+                                   ("max_gpu_kv_storage_gib","单卡最大 KV 存储 GiB")])
     page += table("01　生成速度与显存", "同尺寸按 FPS 降序。最高值仅作定位，比较前核对实际尺寸、输入和卡数。文本与 VAE 的 1 表示开启卸载。首帧从 AR 开始计时，空白不代表零。",
                   sorted(rows, key=lambda r: (-r["height"], -r.get("generated_fps", 0))),
                   ids + [("config","配置"), ("speed","测速"), ("actual_hw","实际尺寸"), ("generated_fps","FPS"),
@@ -661,7 +759,7 @@ def export(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="bench2 output directory")
+    parser.add_argument("root", type=Path, help="bench2 or bench3 output directory")
     try:
         export(parser.parse_args().root)
     except IO_ERRORS as exc:

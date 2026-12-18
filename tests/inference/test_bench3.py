@@ -1,0 +1,163 @@
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+import bench2
+import bench3
+import report
+
+
+def test_matrix(tmp_path, capsys):
+    cases = list(bench3.QuantCase.matrix())
+    assert len(cases) == len({c.label for c in cases}) == 32
+    assert [c.height for c in cases] == [720] * 16 + [480] * 16
+    assert bench3.main(["--dry-run"]) == 0
+    assert "[96/96]" in capsys.readouterr().out
+    args = SimpleNamespace(bf16="base", int8="quant", config="cfg", overlap=64, seed=42, overrides=[])
+    for case in cases:
+        cmd = bench3.command(case, "speed", tmp_path, args)
+        assert cmd[3:7] == ["--sp-size", "8", "--tp-size", "1"]
+        opts = dict(x.split("=", 1) for x in cmd[7:])
+        assert len(opts) == len(cmd[7:])
+        assert opts["dit_weight"] == ("quant" if case.dit_precision == "int8" else "base")
+        assert opts["inference.dit_weight_quantization"] == ("int8" if case.dit_precision == "int8" else "none")
+        assert opts["inference.kv_cache_quantization"] == ("int8" if case.kv_precision == "int8" else "none")
+        assert opts["inference.sparse_attention.enabled"] == opts["model.vae.cutlass_fp8"] == "false"
+        assert opts["inference.seg_ar_segment_vae_decode"] == opts["model.vae.stable_prefix_streaming"]
+        assert opts["model.vae.vae_precision"] == "bf16"
+        assert opts["model.vae.cpu_offload"] == opts["parallelism.text_encoder_cpu_offload"] == "true"
+        assert opts["parallelism.dit_cpu_offload_for_decode"] == "false"
+    assert [(c.dit_precision, c.kv_precision) for c in cases[:4]] == [
+        ("bf16","bf16"), ("int8","bf16"), ("bf16","int8"), ("int8","int8")]
+
+
+@pytest.mark.parametrize("opts", [["--case", "33"], ["--bf16", "x", "--int8", "x"],
+                                  ["--", "model.vae.cutlass_fp8=true"],
+                                  ["--", "inference.kv_cache_quantization=none"]])
+def test_rejected(opts):
+    with pytest.raises(SystemExit):
+        bench3.main(["--dry-run", *opts])
+
+
+def test_resume_and_report(tmp_path, monkeypatch):
+    root, cfg = tmp_path / "b3", tmp_path / "config.yaml"
+    cfg.write_text("name: test")
+    base = tmp_path / "distilled" / "base.safetensors"
+    w8 = tmp_path / "distilled_int8" / "diffusion_pytorch_model_ema_0_995_int8.safetensors"
+    for path in (base, w8):
+        path.parent.mkdir()
+        path.touch()
+    src = tmp_path / "command.json"
+    src.write_text(json.dumps(dict(argv=["bash", "scripts/inference/inference_from_config.sh", str(cfg),
+                                        f"dit_weight={base}", "inference.prompt=demo.json", "inference.seed=17"])))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    calls = []
+
+    def launch(cmd, env, stdout, **kwargs):
+        opts = dict(item.split("=", 1) for item in cmd[7:])
+        assert len(opts) == len(cmd[7:])
+        assert opts["inference.prompt"] == "demo.json" and opts["inference.seed"] == "17"
+        assert env["HY_AR_KV_INT8_STORAGE"] == "0"
+        folder = Path(opts["inference.save_path"])
+        calls.append(folder)
+        if len(calls) == 5:
+            stdout.write("CUDA out of memory")
+            raise subprocess.CalledProcessError(1, cmd)
+        quant = opts["inference.dit_weight_quantization"] == "int8"
+        assert opts["dit_weight"] == str(w8 if quant else base)
+        h, w = json.loads(opts["inference.video_size"])
+        data = dict(rollout="seg_ar", height=h, width=w, steps=8, seed=17, num_frames=4,
+                    input_boundaries=[0, 4], prompt_sha256="a", video_fps=24,
+                    generated_fps=12 if quant else 10, total_seconds=4/(12 if quant else 10),
+                    peak_allocated_gib=18 if quant else 23,
+                    ranks=[dict(rank=i, sparse_calls=0, ar_chunk_ms=[3]) for i in range(8)],
+                    chunks=[dict(segment=0, segment_latents=1, chunk_latents=1, tokens_per_latent=390,
+                                 video_tokens=390, q_slots=391, kv_slots=391)])
+        (folder / "a.performance.json").write_text(json.dumps(data))
+        if len(calls) == 3:
+            for rank in range(8):
+                (folder / f"a.kv.rank{rank}.json").write_text(json.dumps(
+                    dict(int8_kv=True, kv_storage_format="int8", gpu_kv_storage_bytes=2**30)))
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    assert bench3.main(["--speed-only", "--from-run", str(src), "--output", str(root)]) == 1
+    assert len(calls) == 32 and (root / "bench3.json").is_file()
+    report.export(root)
+    out = root / "report"
+    rows = list(report.read_csv(out / "results.csv"))
+    assert len(rows) == 32 and rows[4]["speed"] == "OOM"
+    assert rows[2]["kv_int8_verified_ranks"] == "8" and float(rows[2]["max_gpu_kv_storage_gib"]) == 1
+    pairs = list(report.read_csv(out / "comparisons.csv"))
+    assert len(pairs) == 64
+    pair = next(r for r in pairs if r["baseline"] == "1" and r["target"] == "2")
+    assert float(pair["speedup"]) == 1.2 and float(pair["delta_gib"]) == -5
+    assert all(not r["speedup"] for r in pairs if "5" in (r["baseline"], r["target"]))
+    page = (out / "index.html").read_text(encoding="utf-8")
+    assert "权重 INT8 / KV BF16" in page and "KV 缓存 BF16 → INT8" in page
+    assert bench3.main(["--resume", str(root), "--speed-only"]) == 0
+    assert len(calls) == 33 and calls[-1] == calls[4]
+    with pytest.raises(SystemExit):
+        bench3.main(["--resume", str(root), "--history", "uniform", "--dry-run"])
+
+
+@pytest.mark.parametrize("policy", bench3.HISTORY)
+def test_history_policy(policy, monkeypatch):
+    def inspect(args, parser, root, jobs, devices, env):
+        assert len(jobs) == 96
+        for case, _, _, _, cmd in jobs:
+            opts = dict(item.split("=", 1) for item in cmd[7:])
+            assert len(opts) == len(cmd[7:])
+            assert opts["inference.sliding_window.enabled"] == str(policy != "full").lower()
+            if policy != "full":
+                assert opts["inference.sliding_window.sampling"] == policy
+                assert opts["inference.sliding_window.past_frames"] == "18"
+                assert opts["training.prev_seg_last_frame_only"] == "false"
+                assert opts["inference.max_cache_segments"] == "null"
+            assert ("inference.sliding_window.gamma" in opts) == (policy == "temporal_context")
+        return 0
+    monkeypatch.setattr(bench3, "run_jobs", inspect)
+    assert bench3.main(["--dry-run", "--history", policy]) == 0
+
+
+@pytest.mark.parametrize("flags", [["--past-frames", "1"], ["--history", "recent", "--past-frames", "0"],
+                                   ["--history", "uniform", "--gamma", "2"],
+                                   ["--history", "temporal_context", "--gamma", "nan"],
+                                   ["--", "inference.sliding_window.enabled=true"]])
+def test_bad_history(flags):
+    with pytest.raises(SystemExit):
+        bench3.main(["--dry-run", *flags])
+
+
+def test_archive_report_and_resume(tmp_path, monkeypatch):
+    root, cfg, weight = tmp_path / "b3", tmp_path / "test.yaml", tmp_path / "w8"
+    cfg.write_text("name: test")
+    weight.touch()
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    calls = []
+    def launch(cmd, env, **kwargs):
+        calls.append(cmd)
+        assert env["HY_KV_ARCHIVE_DEVICE"] == "cpu"
+        assert "inference.sliding_window.past_frames=2" in cmd
+        assert "inference.sliding_window.gamma=1.5" in cmd
+        path = Path(next(x.split("=", 1)[1] for x in cmd if x.startswith("inference.save_path=")))
+        for i in range(8):
+            (path / f"a.kv.rank{i}.json").write_text(json.dumps(dict(
+                history_sampling="temporal_context", history_frame_ids=[0, 29],
+                history_total_frames=30, cpu_archive_bytes=2**28, gpu_kv_storage_bytes=2**27)))
+        for name in ("chunks.csv", "segments.csv", "a.performance.json"):
+            (path / name).write_text("test")
+    monkeypatch.setattr(subprocess, "run", launch)
+    monkeypatch.setattr(bench3, "collect", lambda *a: dict(
+        seed=42, prompt_sha256="abc", steps=8, frames=120, playback_fps=24, segment_latents="[30]",
+        chunk_latents="[30]", actual_hw="704x1280", seconds=10, generated_fps=12, peak_allocated_gib=25))
+    assert bench3.main(["--case", "6", "--int8", str(weight), "--config", str(cfg), "--output", str(root),
+                        "--speed-only", "--history", "temporal_context", "--past-frames", "2", "--gamma", "1.5"]) == 0
+    assert bench3.main(["--resume", str(root), "--speed-only"]) == 0 and len(calls) == 1
+    report.export(root)
+    row, = report.read_csv(root / "report/results.csv")
+    assert row["history"] == "temporal_context" and row["history_verified_ranks"] == "8"
+    assert row["history_frame_ids"] == "[0, 29]" and float(row["cpu_archive_gib_sum"]) == 2
+    assert "历史 KV 采样与归档" in (root / "report/index.html").read_text(encoding="utf-8")

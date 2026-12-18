@@ -1,6 +1,64 @@
 # 八卡 5090 离线实验结果阅读指南
 
-适用入口为 [benchmark_5090.py](../../benchmark_5090.py)、[bench2.py](../../bench2.py) 和 [wait8.py](../../wait8.py)。下文命令在服务器的仓库根目录用 Bash 执行。示例假设结果保存在 `output/b2`。已有实验只需要把这个路径换成实际目录。
+适用入口为 [benchmark_5090.py](../../benchmark_5090.py)、[bench2.py](../../bench2.py)、[bench3.py](../../bench3.py) 和 [wait8.py](../../wait8.py)。下文命令在服务器的仓库根目录用 Bash 执行。示例假设结果保存在 `output/b2`。已有实验只需要把这个路径换成实际目录。
+
+## Bench3 量化实验速查
+
+Bench3 固定 SP8、TP1、Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。默认关闭滑动窗口，保留完整历史。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。每个配置默认跑 speed、modules、operators，合计 32 组 96 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。
+
+| 720p | 480p | DiT 卸载 | 分段解码 |
+|---|---|---|---|
+| 1–4 | 17–20 | phase | 关 |
+| 5–8 | 21–24 | phase | 开 |
+| 9–12 | 25–28 | off | 关 |
+| 13–16 | 29–32 | off | 开 |
+
+每行四组按 DiT / KV 顺序固定为 BF16 / BF16、INT8 / BF16、BF16 / INT8、INT8 / INT8。只看权重量化可对比第 1 和 2 组。要验证 INT8 权重是否缓解 Streaming OOM，对比第 5 和 6 组。
+
+在原容器仓库根目录执行。将 `output/b2` 和 `/data/w8.safetensors` 换成已有实验目录和兼容的 INT8 DiT 权重路径。也可以使用带 W8 清单的目录。BF16 路径取自原命令的 `dit_weight`，没有显式传过时补 `--bf16 /data/base.safetensors`。若原路径位于官方 `DiT/distilled/`，可以省略 `--int8`，脚本会尝试同级 `distilled_int8/diffusion_pytorch_model_ema_0_995_int8.safetensors`。预览不加载或校验权重，实际运行前会检查所需路径是否存在。
+
+```bash
+# 预览，不启动 GPU
+python bench3.py --from-run output/b2 --int8 /data/w8.safetensors --dry-run
+# 可选，先单独测第 2 组，输出使用独立目录
+python bench3.py --from-run output/b2 --int8 /data/w8.safetensors --case 2 --speed-only --output output/check3
+# 等待八卡后运行全部配置
+nohup python -u wait8.py -- python bench3.py --from-run output/b2 --int8 /data/w8.safetensors --output output/b3 > wait3.log 2>&1 &
+# 仅在原任务停止后续跑
+nohup python -u wait8.py -- python bench3.py --resume output/b3 > wait3.log 2>&1 &
+# 汇总，不重新推理
+python report.py output/b3
+```
+
+新任务用 `--from-run` 复用输入，续跑用 `--resume` 读取 `bench3.json`。不要对 bench2 目录执行 bench3 续跑。等待脚本的数字简写仍指 bench2，bench3 请使用上面的完整命令。新 Prompt 可在首次启动命令末尾、日志重定向之前加 `-- inference.prompt=data/new.json`。
+
+报告位于 `output/b3/report/`。打开 `index.html` 看量化总表、单组详情和各卡 Top 10。`results.csv` 的 `dit_precision`、`kv_precision` 表示请求的存储精度，`kv_int8_verified_ranks` 来自 speed 的逐卡 KV 审计，`max_gpu_kv_storage_gib` 是各卡 KV 存储快照的最大值。BF16 通常没有单独的 KV 审计文件，空值不能当零。单组详情中 DiT 存储包含 CPU 与 GPU 上的权重和缓冲区，不等于峰值显存。
+
+`comparisons.csv` 分别比较仅切换权重、KV、Streaming 或 DiT 卸载的配置。全部 32 组对应 64 对。若基准 OOM 而目标成功，报告保留双方状态并留空加速比。速度用 `generated_fps`，显存差用 `delta_gib`，负值表示目标组节省显存。
+
+### Bench3 历史 KV 策略
+
+每次运行选择一种策略，实验编号不变。切换策略时指定新的输出目录。新任务的 `--from-run` 只复用输入，历史策略需重新指定。断点续跑从 `bench3.json` 恢复原策略、预算和 gamma，直接用 `--resume` 即可。
+
+| 参数 | 作用 | 完整 CPU 归档 |
+|---|---|---|
+| `--history full` | 默认。关闭滑动窗口，不传帧预算 | 无 |
+| `--history recent` | 只保留近期窗口，文本和视频共享 Token 预算 | 无 |
+| `--history uniform` | 对历史 latent 帧均匀采样 | 有 |
+| `--history recent_mix_uniform` | 保留一半预算的最新帧，其余从较早历史均匀采样 | 有 |
+| `--history temporal_context` | 按时间距离采样，默认偏重最新历史 | 有 |
+
+开启窗口后 `--past-frames` 默认 18，单位是历史 latent 帧，不限制当前段。后三种策略将完整历史归档到 CPU，GPU 只取选中的视频帧及对应段文本，CPU 内存可能随输入增长。仅 temporal_context 接受 `--gamma`，默认 2，取 1 时均匀，大于 1 时偏向近期。只有历史超过预算时才会看到归档采样策略间的选择差异。
+
+```bash
+# 使用官方目录布局自动定位 INT8 权重，等待八卡后运行全部配置
+nohup python -u wait8.py -- python bench3.py --from-run output/b2 --history temporal_context --past-frames 18 --output output/b3tc > wait3tc.log 2>&1 &
+# 直接续跑
+python bench3.py --resume output/b3tc
+python report.py output/b3tc
+```
+
+查看 `results.csv` 的 `history`、`past_frames`、`gamma` 和 `history_verified_ranks`。后三种策略还会在八卡审计齐全时记录 `cpu_archive_gib_sum`（各 rank 缓存归档字节合计，非主机内存峰值）、`history_total_frames` 和 `history_frame_ids`（Rank 0 最后一次审计的选中帧）。单组 HTML 详情可核对每张卡的采样与归档记录。结果来自 speed 轮的 `*.kv.rankN.json`，不表示生成每段时都使用这一组帧。
 
 ## 1. 先看哪份结果
 
