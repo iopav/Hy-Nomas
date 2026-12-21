@@ -110,7 +110,7 @@ def load_run(root):
     observed = {k[0] for k in rows} | {p.name for p in root.glob("*_dit-*_tile*") if p.is_dir()}
     quant = manifest.name == "bench3.json" or any("_w-" in label for label in observed)
     make_matrix = QuantCase.matrix if quant else bench2.matrix
-    all_cases = list(make_matrix("all", tile))
+    all_cases = list(QuantCase.catalog(tile) if quant else make_matrix("all", tile))
     numbers = {c.label: i for i, c in enumerate(all_cases, 1)}
     cases = {}
     if settings:
@@ -128,7 +128,7 @@ def load_run(root):
     for label in sorted(observed - cases.keys()):
         if quant:
             match = re.search(r"_tile(\d+)_w-", label)
-            known = {c.label: c for c in QuantCase.matrix(tile=int(match[1]))} if match else {}
+            known = {c.label: c for c in QuantCase.catalog(int(match[1]))} if match else {}
             if label in known:
                 cases[label] = known[label]
             else:
@@ -234,6 +234,8 @@ def summarize(root, case, num, records):
     for phase in PHASES:
         path = root / case.label / phase
         row = records.get((case.label, phase), {})
+        if row.get("reused_from"):
+            out[phase + "_reused_from"] = row["reused_from"]
         status = row.get("status") or ("未完成" if path.exists() else "无记录")
         if row.get("warning") and row["warning"] not in notes:
             notes.append(row["warning"])
@@ -622,6 +624,10 @@ def case_detail(root, row, pairs):
                                   for k, label in cards) + "</header>"
     html += table("运行状态", "目录 " + escape(row["case"]), [row],
                   [("speed", "测速"), ("modules", "模块"), ("operators", "算子与通信"), ("notes", "诊断")])
+    reused = [dict(phase=p, source=row[p+"_reused_from"]) for p in PHASES if row.get(p+"_reused_from")]
+    if reused:
+        html += table("旧结果来源", "这些轮次复用已有测量，未重新推理。", reused,
+                      [("phase", "轮次"), ("source", "来源目录")])
     statuses = {row[p] for p in PHASES}
     if "UNSUPPORTED" in statuses and statuses <= {"UNSUPPORTED", "无记录"}:
         return html + "<section><p>原生稀疏注意力要求 cache_txt=True，实验一跳过 ChunkAR + Sparse，未执行推理。</p></section>"
@@ -753,12 +759,14 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
                                    ("segment_latents","段长"), ("chunk_latents","块长"),
                                    ("max_q_slots","最大 Q"), ("max_kv_slots","最大 KV")])
     if "dit_precision" in rows[0]:
+        for r in rows:
+            r["reused_phases"] = ", ".join(p for p in PHASES if r.get(p+"_reused_from"))
         page += table("Bench3 · 量化与并行实验", "精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
                       "用卡数为 SP × TP。TP 仅使用 BF16 权重。审计卡数来自实际 INT8 KV 记录，缺失值不代表零。",
                       rows, ids + [("sp","SP"), ("tp","TP"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
                                    ("past_frames","帧预算"), ("gamma","γ"), ("history_verified_ranks","策略确认卡数"),
                                    ("cpu_archive_gib_sum","CPU 归档合计 GiB"), ("stream","流式"),
-                                   ("dit_cpu","DiT 卸载"), ("speed","测速"), ("generated_fps","FPS"),
+                                   ("dit_cpu","DiT 卸载"), ("reused_phases","复用轮次"), ("speed","测速"), ("generated_fps","FPS"),
                                    ("peak_allocated_gib","峰值 GiB"), ("kv_int8_verified_ranks","INT8 KV 确认卡数"),
                                    ("max_gpu_kv_storage_gib","单卡最大 KV 存储 GiB")])
     hint = "同尺寸按 FPS 降序。最高值仅作定位，比较前核对实际尺寸、输入和卡数。"

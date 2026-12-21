@@ -1,4 +1,4 @@
-"""Dense SegAR weight, KV storage and SP/TP benchmarks on 2, 4 or 8 GPUs."""
+"""Eight-GPU dense SegAR weight, KV storage and SP/TP benchmarks."""
 import argparse
 import csv
 from dataclasses import asdict, dataclass, replace
@@ -9,14 +9,17 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import bench2
 from bench2 import complete, save_tables, stream_metrics
 from benchmark_5090 import collect
 
 HISTORY = ("full", "recent", "uniform", "recent_mix_uniform", "temporal_context")
+SIGNATURE_KEYS = ("prompt_sha256", "seed", "steps", "frames", "playback_fps", "segment_latents", "chunk_latents")
 SAVED_KEYS = ("config", "seed", "tile", "overlap", "no_warmup", "overrides", "case",
               "bf16", "int8", "history", "past_frames", "gamma", "suite")
 
@@ -32,12 +35,15 @@ class QuantCase(bench2.Case):
 
     @property
     def label(self):
-        return f"{super().label}_w-{self.dit_precision}_kv-{self.kv_precision}"
+        return f"{self.base_label}_w-{self.dit_precision}_kv-{self.kv_precision}"
+
+    @property
+    def base_label(self):
+        return super().label
 
     @classmethod
-    def matrix(cls, suite="all", tile=0):
-        if suite not in ("all", "quant", "tp", "sp-int8", "parallel"):
-            raise ValueError("Unknown bench3 suite")
+    def catalog(cls, tile=0):
+        """Stable numbering and legacy report lookup, including retired 2/4-GPU IDs."""
         cases = {}
         for (h, w), dit, stream, kv, weights in itertools.product(
                 [(720, 1280), (480, 832)], ["phase", "off"], [False, True],
@@ -50,14 +56,21 @@ class QuantCase(bench2.Case):
                 for n in (2, 4, 8):
                     for sp, tp in ((n, 1), (1, n)):
                         cases[cls(h, w, tile, sp=sp, tp=tp, dit_cpu="decode", kv_precision=kv)] = ["tp"]
-        # Native TP rejects quantized DiT weights. W8 scaling is SP-only.
+        # Native TP rejects quantized DiT weights.
         for h, w in ((720, 1280), (480, 832)):
             for kv in ("bf16", "int8"):
                 for n in (2, 4, 8):
                     cases[cls(h, w, tile, sp=n, dit_cpu="decode", dit_precision="int8",
                               kv_precision=kv)] = ["sp-int8"]
-        return {c: tags for c, tags in cases.items()
-                if suite == "all" or suite in tags or (suite == "parallel" and "quant" not in tags)}
+        return cases
+
+    @classmethod
+    def matrix(cls, suite="all", tile=0):
+        if suite not in ("all", "quant", "tp", "sp-int8", "parallel"):
+            raise ValueError("Unknown bench3 suite")
+        return {c: tags for c, tags in cls.catalog(tile).items()
+                if (c.sp, c.tp) in ((8, 1), (1, 8))
+                and (suite == "all" or suite in tags or (suite == "parallel" and "quant" not in tags))}
 
     @staticmethod
     def prepare(args, cases):
@@ -172,6 +185,111 @@ def reuse_inputs(args):
 
 
 
+def reuse_index(directories, root, config):
+    """Index only explicitly selected, successful passes. Do not trust CSV folder paths."""
+    index = {}
+    for src in dict.fromkeys(p.expanduser().resolve() for p in directories):
+        if src.is_relative_to(root.resolve()) or root.resolve().is_relative_to(src):
+            raise ValueError("Use separate, non-nested directories for --reuse and the destination")
+        if not (src / "summary.csv").is_file() or not (src / "preset.yaml").is_file():
+            raise ValueError(f"--reuse expects a run directory containing summary.csv and preset.yaml: {src}")
+        if (src / "preset.yaml").read_bytes() != Path(config).read_bytes():
+            print(f"IGNORE {src}: different preset.yaml")
+            continue
+        with (src / "summary.csv").open(encoding="utf-8-sig", newline="") as f:
+            latest = {(r["case"], r["phase"]): r for r in csv.DictReader(f, strict=True)}
+        for key, row in latest.items():
+            if None not in row and row.get("status") == "ok":
+                index.setdefault(key, []).append((src, row))
+    return index
+
+
+def comparable(record, preset):
+    # Bench2 leaves some BF16 options in the preset; Bench3 sets them explicitly.
+    argv = record["argv"]
+    env = dict(HY_AR_KV_INT8_STORAGE="0", HY_DIT_COMPILE_PREPOST="0", HY_KV_ARCHIVE_DEVICE="cpu")
+    env.update(record["env"])
+    opts = {}
+    for arg in argv[7:]:
+        key, sep, value = arg.partition("=")
+        if not sep or key in opts:
+            raise ValueError("ambiguous override")
+        opts[key] = value
+    opts.pop("inference.save_path")
+    for key in ("model.dit.master_weight_type", "model.vae.vae_precision", "model.vae.deepgemm_fp8",
+                "model.vae.cutlass_fp8", "model.vae.cute_attention", "model.vae.attention_backend",
+                "inference.torch_compile", "dit_weight"):
+        if key not in opts:
+            value = preset
+            for part in key.split("."):
+                value = value.get(part, {}) if isinstance(value, dict) else {}
+            if isinstance(value, (str, bool)):
+                opts[key] = str(value).lower() if isinstance(value, bool) else value
+    return argv[:7], env, opts
+
+
+def reusable_pass(index, case, phase, record, reference, actual_hw):
+    labels = [case.label]
+    if case.dit_precision == case.kv_precision == "bf16":
+        labels.append(case.base_label)
+    world = case.sp * case.tp
+    for label in labels:
+        for src, row in index.get((label, phase), ()):
+            folder = src / label / phase
+            try:
+                if (folder.resolve() != folder or not complete(folder, phase, world)
+                        or any(p.is_symlink() for p in folder.rglob("*"))):
+                    raise ValueError("incomplete output")
+                old = json.loads((folder / "command.json").read_text(encoding="utf-8"))
+                preset = {}
+                if label == case.base_label:
+                    import yaml
+                    try:
+                        preset = yaml.safe_load((src / "preset.yaml").read_text(encoding="utf-8"))
+                    except yaml.YAMLError as exc:
+                        raise ValueError("cannot read preset") from exc
+                if comparable(old, preset) != comparable(record, preset):
+                    raise ValueError("command or environment mismatch")
+                perf = json.loads(next(folder.rglob("*.performance.json")).read_text(encoding="utf-8"))
+                signature = tuple(row[k] for k in SIGNATURE_KEYS)
+                segments = {c["segment"]: c["segment_latents"] for c in perf["chunks"]}
+                measured = tuple(str(perf[k]) for k in ("prompt_sha256", "seed", "steps", "num_frames", "video_fps"))
+                measured += (json.dumps(list(segments.values())), json.dumps([c["chunk_latents"] for c in perf["chunks"]]))
+                if (not all(signature) or signature != measured or
+                        (reference is not None and reference != signature) or
+                        row["actual_hw"] != f"{perf['height']}x{perf['width']}" or
+                        (actual_hw and actual_hw != row["actual_hw"]) or
+                        sorted(r["rank"] for r in perf["ranks"]) != list(range(world)) or
+                        perf["rollout"] != "seg_ar" or any(r["sparse_calls"] for r in perf["ranks"])):
+                    raise ValueError("input, shape or rank mismatch")
+                if phase == "speed" and not (float(row["generated_fps"]) == float(perf["generated_fps"]) > 0
+                                             and float(row["seconds"]) == float(perf["total_seconds"]) > 0):
+                    raise ValueError("invalid speed")
+                return folder, row, signature
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as exc:
+                print(f"IGNORE {folder}: {exc}")
+
+
+def archive_attempt(root, path):
+    if path.exists():
+        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"Unsafe retry directory: {path}")
+        path.rename(path.with_name(path.name + datetime.now().strftime(".previous_%Y%m%d_%H%M%S_%f")))
+
+
+def copy_pass(root, path, source, record):
+    if not path.resolve().is_relative_to(root.resolve()) or path.resolve().is_relative_to(source.resolve()):
+        raise ValueError(f"Unsafe reuse destination: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / "pass"
+        shutil.copytree(source, staged)
+        (staged / "command.json").replace(staged / "source_command.json")
+        (staged / "command.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+        archive_attempt(root, path)
+        staged.rename(path)
+
+
 def restore(args):
     root = args.resume
     saved = json.loads((root / "bench3.json").read_text(encoding="utf-8"))
@@ -198,6 +316,8 @@ def main(argv=None):
                         help="all (default), original quant, BF16 SP/TP, W8 SP, or both parallel suites")
     parser.add_argument("--config")
     parser.add_argument("--from-run", type=Path, help="previous grid directory or command.json")
+    parser.add_argument("--reuse", action="append", type=Path, default=[], metavar="DIR",
+                        help="reuse complete matching passes from a bench2/bench3 run (repeatable)")
     dest = parser.add_mutually_exclusive_group()
     dest.add_argument("--output", type=Path)
     dest.add_argument("--resume", type=Path, help="fill new cases and retry failed or incomplete passes in place")
@@ -244,9 +364,10 @@ def main(argv=None):
         print(f"History: {args.history}, past_frames={args.past_frames}, gamma={args.gamma}")
         cases = QuantCase.matrix(args.suite, tile=args.tile)
         if args.case is not None:
-            full = list(QuantCase.matrix(tile=args.tile))
+            full = list(QuantCase.catalog(args.tile))
             if not 1 <= args.case <= len(full) or full[args.case - 1] not in cases:
-                parser.error(f"Use a global --case 1..{len(full)} belonging to the selected suite")
+                valid = [i for i, c in enumerate(full, 1) if c in cases]
+                parser.error(f"Bench3 runs only SP8 or TP8. Valid --case IDs for {args.suite}: {valid}")
             selected = full[args.case - 1]
             cases = {selected: cases[selected]}
         cases = {replace(c, history=args.history, past_frames=args.past_frames, gamma=args.gamma): groups
@@ -257,12 +378,13 @@ def main(argv=None):
             parser.error("tile and overlap must be nonnegative multiples of 32, tile=0 or tile>overlap")
         phases = ["speed"] if args.speed_only else ["speed", "modules", "operators"]
         root = args.resume or args.output or Path("output") / datetime.now().strftime("bench3_%Y%m%d_%H%M%S")
+        args.reuse_index = reuse_index(args.reuse, root, args.config)
         jobs = []
         for case, groups in cases.items():
             for phase in phases:
                 path = root / case.label / phase
                 jobs.append((case, groups, phase, path, command(case, phase, path, args)))
-    except (ValueError, OSError, KeyError, IndexError) as exc:
+    except (ValueError, OSError, KeyError, IndexError, csv.Error) as exc:
         parser.error(str(exc))
     env = os.environ.copy()
     for key in ("HY_PROFILE_DIR", "HY_INFER_SAVE_FINAL_LATENTS_PATH"):
@@ -295,8 +417,15 @@ def run_jobs(args, parser, root, jobs, devices, env):
         with (root / "summary.csv").open(encoding="utf-8-sig", newline="") as stream:
             for old in csv.DictReader(stream):
                 results[old["case"], old["phase"]] = old
-    signature_keys = ("prompt_sha256", "seed", "steps", "frames", "playback_fps",
-                      "segment_latents", "chunk_latents")
+    if args.reuse:
+        # A restricted --suite can have no local successes but still share a run with other cases.
+        for old in results.values():
+            if old.get("status") != "ok" or not all(old.get(k) for k in SIGNATURE_KEYS):
+                continue
+            sig = tuple(old[k] for k in SIGNATURE_KEYS)
+            if reference is not None and sig != reference:
+                parser.error("Inconsistent input signatures in destination")
+            reference = sig
     pending = []
     # Validate all existing jobs before touching a previous attempt.
     for case, groups, phase, path, cmd in jobs:
@@ -317,7 +446,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
             if stored != record:
                 parser.error(f"Command or GPU settings changed for {path}. Use the original settings.")
             if previous.get("status") == "ok" and complete(path, phase, world):
-                sig = tuple(previous[k] for k in signature_keys)
+                sig = tuple(previous[k] for k in SIGNATURE_KEYS)
                 if reference is not None and sig != reference:
                     parser.error("Inconsistent input signatures in saved results")
                 reference = sig
@@ -339,6 +468,27 @@ def run_jobs(args, parser, root, jobs, devices, env):
             temp = manifest.with_suffix(".json.tmp")
             temp.write_text(json.dumps(saved, indent=2), encoding="utf-8")
             temp.replace(manifest)
+    if args.reuse:
+        remaining = []
+        for job in pending:
+            case, groups, phase, path, cmd, settings = job
+            record = dict(env=settings, argv=cmd)
+            size = (case.height, case.width)
+            match = reusable_pass(args.reuse_index, case, phase, record, reference, resolutions.get(size))
+            if not match:
+                remaining.append(job)
+                continue
+            source, row, reference = match
+            resolutions[size] = row["actual_hw"]
+            print(f"REUSE {source} -> {path}", flush=True)
+            if not args.dry_run:
+                copy_pass(root, path, source, record)
+                imported = dict(row, **asdict(case))
+                imported.update(case=case.label, suite=",".join(groups), folder=str(path), reused_from=str(source))
+                results[case.label, phase] = imported
+                save_tables(root, results)
+        print(f"Local: {len(jobs)-len(pending)}, reused: {len(pending)-len(remaining)}, pending: {len(remaining)}")
+        pending = remaining
     failed_speed = set()
     for i, (case, groups, phase, path, cmd, settings) in enumerate(pending, 1):
         world = case.sp * case.tp
@@ -350,10 +500,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
             results[key] = dict(case=case.label, phase=phase, status="skipped", error="speed failed")
             save_tables(root, results)
             continue
-        if path.exists():
-            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
-                parser.error(f"Unsafe retry directory: {path}")
-            path.rename(path.with_name(phase + datetime.now().strftime(".previous_%Y%m%d_%H%M%S_%f")))
+        archive_attempt(root, path)
         path.mkdir(parents=True)
         (path / "command.json").write_text(json.dumps(dict(env=settings, argv=cmd), indent=2), encoding="utf-8")
         row = dict(case=case.label, suite=",".join(groups), phase=phase, status="ok",
@@ -363,7 +510,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
             with log.open("w") as stream:
                 subprocess.run(cmd, env={**env, **settings}, stdout=stream, stderr=subprocess.STDOUT, check=True)
             info = collect(path, phase, "seg_ar", False, world)
-            signature = tuple(str(info[k]) for k in signature_keys)
+            signature = tuple(str(info[k]) for k in SIGNATURE_KEYS)
             if reference is not None and reference != signature:
                 raise ValueError("Input, seed, steps, frames, fps or segment schedule changed")
             if resolutions.setdefault((case.height, case.width), info["actual_hw"]) != info["actual_hw"]:

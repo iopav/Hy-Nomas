@@ -23,7 +23,7 @@ python report.py output/grid_20261221_120000
 
 ## Bench3 量化实验速查
 
-Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。默认关闭滑动窗口，保留完整历史。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。默认共 68 组，每组跑 speed、modules、operators，合计 204 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。原 1–32 组固定 SP8、TP1。
+Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。默认关闭滑动窗口，保留完整历史。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。默认共 44 组，每组跑 speed、modules、operators，合计 132 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。原 1–32 组固定 SP8、TP1。
 
 | 720p | 480p | DiT 卸载 | 分段解码 |
 |---|---|---|---|
@@ -36,16 +36,16 @@ Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。默认
 
 ### Bench3 并行实验
 
-新增组沿用 Bench2 并行实验的整片解码和 DiT decode 卸载。SP 和 TP 分别测试，另一维固定为 1。每组使用可见 GPU 列表的前 SP × TP 张卡。TP 要求未量化 DiT 权重，KV 存储精度单独切换。每行按表中顺序编号。
+新增组沿用 Bench2 并行实验的整片解码和 DiT decode 卸载。仅测试 SP8 TP1 和 SP1 TP8，每组使用可见 GPU 列表的前八张卡。为兼容已有结果，保留原编号。旧两卡和四卡数据仍可查看，续跑不再调度这些组。TP 要求未量化 DiT 权重，KV 存储精度单独切换。每行按表中顺序编号。
 
 | 720p | 480p | DiT / KV | 并行顺序 |
 |---|---|---|---|
-| 33–38 | 45–50 | BF16 / BF16 | SP2、TP2、SP4、TP4、SP8、TP8 |
-| 39–44 | 51–56 | BF16 / INT8 | SP2、TP2、SP4、TP4、SP8、TP8 |
-| 57–59 | 63–65 | INT8 / BF16 | SP2、SP4、SP8 |
-| 60–62 | 66–68 | INT8 / INT8 | SP2、SP4、SP8 |
+| 37、38 | 49、50 | BF16 / BF16 | SP8、TP8 |
+| 43、44 | 55、56 | BF16 / INT8 | SP8、TP8 |
+| 59 | 65 | INT8 / BF16 | SP8 |
+| 62 | 68 | INT8 / INT8 | SP8 |
 
-旧版 32 组全量目录直接用 `--resume` 原地补齐到 68 组。脚本恢复权重路径、输入、Seed、历史策略、Tile 和预热设置，逐轮跳过成功且文件完整的结果，重试失败或缺损的轮次。原 96 轮均完整时只剩 108 轮。预览不改目录，正式全量续跑后报告覆盖新旧配置。不会启动 TP 搭配 INT8 DiT、TP 与 SP 同时大于 1 等不支持的组合。
+旧版 32 组全量目录直接用 `--resume` 原地补齐到 44 组。脚本恢复权重路径、输入、Seed、历史策略、Tile 和预热设置，逐轮跳过成功且文件完整的结果，重试失败或缺损的轮次。原 96 轮均完整时只剩 36 轮。预览不改目录，正式全量续跑后报告覆盖新旧配置。不会启动 TP 搭配 INT8 DiT、TP 与 SP 同时大于 1 等不支持的组合。
 
 ```bash
 python bench3.py --resume output/b3 --dry-run
@@ -55,7 +55,7 @@ python report.py output/b3
 
 原来明确选了单组或套件的目录，默认沿用该范围。旧全量目录仅想重试原 32 组时加 `--suite quant`，只跑新增组时加 `--suite parallel`。以 `--suite quant` 创建的完整 32 组目录可用 `--resume output/b3 --suite all` 扩展。仅测速用 `--speed-only`。需要单独目录时仍可用 `--from-run output/b3 --suite parallel --output output/b3p`，此时需手动指定原先的非默认历史策略、Tile 等设置。
 
-仅跑同卡数对照用 `--suite tp`（33–56），仅跑 INT8 DiT 扩卡用 `--suite sp-int8`（57–68），原量化矩阵用 `--suite quant`（1–32）。单组使用全局编号，如 `--case 38`。比较 33、35、37 看 SP 扩卡，比较 37、38 看八卡 SP 与 TP。两卡或四卡若显存不足，报告保留失败状态。
+仅跑八卡 BF16 DiT 对照用 `--suite tp`（8 组），只跑 INT8 DiT 的 SP8 decode 卸载组用 `--suite sp-int8`（4 组），原量化矩阵用 `--suite quant`（1–32）。单组使用全局编号，如 `--case 38`。比较 37、38 看八卡 SP 与 TP，比较 37、59 看 SP8 下的权重量化。
 
 在原容器仓库根目录执行。将 `output/b2` 和 `/data/w8.safetensors` 换成已有实验目录和兼容的 INT8 DiT 权重路径。也可以使用带 W8 清单的目录。BF16 路径取自原命令的 `dit_weight`，没有显式传过时补 `--bf16 /data/base.safetensors`。若原路径位于官方 `DiT/distilled/`，可以省略 `--int8`，脚本会尝试同级 `distilled_int8/diffusion_pytorch_model_ema_0_995_int8.safetensors`。预览不加载或校验权重，实际运行前会检查所需路径是否存在。
 
@@ -76,7 +76,21 @@ python report.py output/b3
 
 报告位于 `output/b3/report/`。打开 `index.html` 看量化总表、单组详情和各卡 Top 10。`results.csv` 的 `dit_precision`、`kv_precision` 表示请求的存储精度，`kv_int8_verified_ranks` 来自 speed 的逐卡 KV 审计，`max_gpu_kv_storage_gib` 是各卡 KV 存储快照的最大值。BF16 通常没有单独的 KV 审计文件，空值不能当零。单组详情中 DiT 存储包含 CPU 与 GPU 上的权重和缓冲区，不等于峰值显存。
 
-`comparisons.csv` 比较权重、KV、Streaming、DiT 卸载、同卡数 SP 与 TP，以及同并行策略 2→4、4→8 卡的变化。完整 68 组对应 138 对。若基准 OOM 而目标成功，报告保留双方状态并留空加速比。速度用 `generated_fps`，显存差用 `delta_gib`，负值表示目标组节省显存。
+`comparisons.csv` 比较权重、KV、Streaming、DiT 卸载、八卡 SP 与 TP。完整 44 组对应 86 对。若基准 OOM 而目标成功，报告保留双方状态并留空加速比。速度用 `generated_fps`，显存差用 `delta_gib`，负值表示目标组节省显存。
+
+### Bench3 跨目录去重
+
+在启动或续跑 Bench3 时，每个旧 Bench2 或 Bench3 结果根目录加一次 `--reuse`。目录中应有 `summary.csv`、`preset.yaml` 和实际的各轮文件。目标目录只放在 `--resume` 后，不要同时放在 `--reuse` 后。先预览，确认复用数量和待跑数量。
+
+```bash
+python bench3.py --resume output/b3 --reuse output/b2 --reuse output/old_b3 --dry-run
+nohup python -u wait8.py -- python bench3.py --resume output/b3 --reuse output/b2 --reuse output/old_b3 > wait3_reuse.log 2>&1 &
+python report.py output/b3
+```
+
+`Local` 是目标目录已完成的轮次，`reused` 是从其他目录命中的轮次，`pending` 是剩余待处理轮次。优先使用本地完整记录，再匹配 Bench3、Bench2，同类按参数顺序取首个匹配。speed、modules、operators 分开判断。失败或缺文件的来源不复用。只有组合、配置、命令、GPU 设置等匹配才复用，已有输入签名时还核对 Prompt 哈希等字段。Bench2 默认最多对应 Bench3 的 1、5、9、17、21、25、37、38、49、50 共 10 组。自定义历史策略或其他差异可能减少命中。
+
+正式运行复制完整轮次到目标目录，不修改原目录。预留视频和 Trace 所需磁盘空间，使用已停止写入的来源目录。HTML 的“复用轮次”和单组“旧结果来源”可查出处，`summary.csv` 中为 `reused_from`。已复制的轮次后续不依赖源目录。未复制的轮次若要继续查找需再次提供 `--reuse`。旧记录不能证明同路径的外部权重、输入内容和软件环境没有变过，请仅选择可比的实验。`--from-run` 单独使用时只复用输入，不导入测量结果。
 
 ### Bench3 历史 KV 策略
 
