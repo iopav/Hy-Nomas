@@ -2,9 +2,28 @@
 
 适用入口为 [benchmark_5090.py](../../benchmark_5090.py)、[bench2.py](../../bench2.py)、[bench3.py](../../bench3.py) 和 [wait8.py](../../wait8.py)。下文命令在服务器的仓库根目录用 Bash 执行。示例假设结果保存在 `output/b2`。已有实验只需要把这个路径换成实际目录。
 
+## 5090 实验一离线报告
+
+将下方路径替换为 `benchmark_5090.py` 输出的根目录，通常含 `summary.csv`、`fps.csv` 和各组子目录。脚本读取已有结果，无需重新推理。
+
+```bash
+python report.py output/grid_20261221_120000
+```
+
+在该目录的 `report/` 下打开 `index.html`。概览按尺寸筛选，选择 Case 后可查看 Segment、Chunk、Q/KV、逐卡耗时与通信，再选择 Rank 查看模块与算子 Top 10。可单独复制 HTML 到本地查看。`results.csv` 保存逐组汇总，`comparisons.csv` 保存四组同尺寸对照。
+
+| 720p | 480p | 配置 | 对照目的 |
+|---|---|---|---|
+| 1 | 5 | SegAR Dense | 同尺寸基准 |
+| 2 | 6 | SegAR Sparse | 比较稀疏注意力 |
+| 3 | 7 | ChunkAR Dense | 比较分块生成 |
+| 4 | 8 | ChunkAR Sparse | 原生不支持，记录为 UNSUPPORTED |
+
+跨 AR 模式对比允许 Chunk 长度变化，仍要求实际尺寸、输入哈希、seed、步数、帧数、播放帧率和 Segment 长度一致。ChunkAR 未拆块时不算加速比。编号对应固定八个配置，缺少轮次显示“无记录”，可能只运行了部分 passes。卡数从 `command.json` 读取，缺失时提示按默认八卡展示。
+
 ## Bench3 量化实验速查
 
-Bench3 固定 SP8、TP1、Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。默认关闭滑动窗口，保留完整历史。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。每个配置默认跑 speed、modules、operators，合计 32 组 96 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。
+Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。默认关闭滑动窗口，保留完整历史。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。默认共 68 组，每组跑 speed、modules、operators，合计 204 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。原 1–32 组固定 SP8、TP1。
 
 | 720p | 480p | DiT 卸载 | 分段解码 |
 |---|---|---|---|
@@ -14,6 +33,26 @@ Bench3 固定 SP8、TP1、Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸
 | 13–16 | 29–32 | off | 开 |
 
 每行四组按 DiT / KV 顺序固定为 BF16 / BF16、INT8 / BF16、BF16 / INT8、INT8 / INT8。只看权重量化可对比第 1 和 2 组。要验证 INT8 权重是否缓解 Streaming OOM，对比第 5 和 6 组。
+
+### Bench3 并行实验
+
+新增组沿用 Bench2 并行实验的整片解码和 DiT decode 卸载。SP 和 TP 分别测试，另一维固定为 1。每组使用可见 GPU 列表的前 SP × TP 张卡。TP 要求未量化 DiT 权重，KV 存储精度单独切换。每行按表中顺序编号。
+
+| 720p | 480p | DiT / KV | 并行顺序 |
+|---|---|---|---|
+| 33–38 | 45–50 | BF16 / BF16 | SP2、TP2、SP4、TP4、SP8、TP8 |
+| 39–44 | 51–56 | BF16 / INT8 | SP2、TP2、SP4、TP4、SP8、TP8 |
+| 57–59 | 63–65 | INT8 / BF16 | SP2、SP4、SP8 |
+| 60–62 | 66–68 | INT8 / INT8 | SP2、SP4、SP8 |
+
+旧版目录用 `--resume` 保持原范围。只补跑新增 36 组可用以下命令，旧任务采用窗口策略时还需重复指定原来的历史参数、Tile 等配置。`--from-run` 复用输入和权重路径，不复制整个实验设置。
+
+```bash
+nohup python -u wait8.py -- python bench3.py --from-run output/b3 --suite parallel --output output/b3p > wait3p.log 2>&1 &
+python report.py output/b3p
+```
+
+仅跑同卡数对照用 `--suite tp`（33–56），仅跑 INT8 DiT 扩卡用 `--suite sp-int8`（57–68），原量化矩阵用 `--suite quant`（1–32）。单组使用全局编号，如 `--case 38`。比较 33、35、37 看 SP 扩卡，比较 37、38 看八卡 SP 与 TP。两卡或四卡若显存不足，报告保留失败状态。
 
 在原容器仓库根目录执行。将 `output/b2` 和 `/data/w8.safetensors` 换成已有实验目录和兼容的 INT8 DiT 权重路径。也可以使用带 W8 清单的目录。BF16 路径取自原命令的 `dit_weight`，没有显式传过时补 `--bf16 /data/base.safetensors`。若原路径位于官方 `DiT/distilled/`，可以省略 `--int8`，脚本会尝试同级 `distilled_int8/diffusion_pytorch_model_ema_0_995_int8.safetensors`。预览不加载或校验权重，实际运行前会检查所需路径是否存在。
 
@@ -34,7 +73,7 @@ python report.py output/b3
 
 报告位于 `output/b3/report/`。打开 `index.html` 看量化总表、单组详情和各卡 Top 10。`results.csv` 的 `dit_precision`、`kv_precision` 表示请求的存储精度，`kv_int8_verified_ranks` 来自 speed 的逐卡 KV 审计，`max_gpu_kv_storage_gib` 是各卡 KV 存储快照的最大值。BF16 通常没有单独的 KV 审计文件，空值不能当零。单组详情中 DiT 存储包含 CPU 与 GPU 上的权重和缓冲区，不等于峰值显存。
 
-`comparisons.csv` 分别比较仅切换权重、KV、Streaming 或 DiT 卸载的配置。全部 32 组对应 64 对。若基准 OOM 而目标成功，报告保留双方状态并留空加速比。速度用 `generated_fps`，显存差用 `delta_gib`，负值表示目标组节省显存。
+`comparisons.csv` 比较权重、KV、Streaming、DiT 卸载、同卡数 SP 与 TP，以及同并行策略 2→4、4→8 卡的变化。完整 68 组对应 138 对。若基准 OOM 而目标成功，报告保留双方状态并留空加速比。速度用 `generated_fps`，显存差用 `delta_gib`，负值表示目标组节省显存。
 
 ### Bench3 历史 KV 策略
 

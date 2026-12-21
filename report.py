@@ -1,8 +1,8 @@
-"""Summarize a bench2 or bench3 run offline: python report.py output/b3"""
+"""Summarize a benchmark_5090, bench2 or bench3 run offline."""
 import argparse
 from collections import Counter, defaultdict
 import csv
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from html import escape
 import json
@@ -38,6 +38,44 @@ def number(value):
     return n
 
 
+@dataclass(frozen=True)
+class GridCase:
+    height: int
+    width: int
+    rollout: str
+    sparse: bool
+    sp: int = 8
+    tp: int = 1
+
+    @property
+    def label(self):
+        return f"{self.height}x{self.width}_{self.rollout}_{'sparse' if self.sparse else 'dense'}"
+
+
+def load_grid(root, rows, warnings, grid):
+    # Experiment 1 has no run manifest. Its launcher uses one SP size for the entire grid.
+    sizes = set()
+    for c in grid:
+        for phase in PHASES:
+            command = root / c.label / phase / "command.json"
+            if not command.is_file():
+                continue
+            try:
+                argv = json.loads(command.read_text(encoding="utf-8"))["argv"]
+                n = int(argv[argv.index("--sp-size") + 1])
+                if n < 1:
+                    raise ValueError()
+                sizes.add(n)
+            except (*IO_ERRORS, AttributeError, IndexError):
+                warnings.append(f"{c.label}/{phase} 无法读取 SP 卡数")
+    if len(sizes) > 1:
+        raise ValueError("实验一目录中存在不同 SP 卡数，请按原始运行目录生成报告")
+    if not sizes:
+        warnings.append("缺少可读的 command.json，按实验一默认 SP8 展示。")
+    cases = [replace(c, sp=next(iter(sizes), 8)) for c in grid]
+    return cases, {c.label: i for i, c in enumerate(cases, 1)}, rows, warnings
+
+
 def load_run(root):
     rows, warnings = {}, []
     manifest = root / ("bench3.json" if (root / "bench3.json").exists() else "bench2.json")
@@ -63,6 +101,11 @@ def load_run(root):
                 rows[r["case"], phase] = r
         except IO_ERRORS as e:
             warnings.append(f"{name} 读取不完整 {e}")
+    grid = [GridCase(h, w, rollout, sparse) for h, w in ((720, 1280), (480, 832))
+            for rollout in ("seg_ar", "chunk_ar") for sparse in (False, True)]
+    if not manifest.exists() and any((root / c.label).is_dir() or
+                                     any((c.label, p) in rows for p in PHASES) for c in grid):
+        return load_grid(root, rows, warnings, grid)
     tile = int(settings.get("tile", 0))
     observed = {k[0] for k in rows} | {p.name for p in root.glob("*_dit-*_tile*") if p.is_dir()}
     quant = manifest.name == "bench3.json" or any("_w-" in label for label in observed)
@@ -78,7 +121,8 @@ def load_run(root):
             c = all_cases[i-1]
             cases[c.label] = c
         else:
-            cases = {c.label: c for c in make_matrix(settings.get("suite", "all"), tile)}
+            suite = settings.get("suite", "quant" if quant else "all")
+            cases = {c.label: c for c in make_matrix(suite, tile)}
     else:
         warnings.append("无有效实验清单，仅列出已发现的配置，无法确定原计划范围。")
     for label in sorted(observed - cases.keys()):
@@ -98,7 +142,7 @@ def load_run(root):
         cases[label] = bench2.Case(int(h), int(w), int(size), stream == "1", text == "1",
                                    dit, vae == "1", int(sp), int(tp))
     if not cases:
-        raise ValueError("找不到实验配置，请指定 bench2 或 bench3 的结果目录")
+        raise ValueError("找不到实验配置，请指定 benchmark_5090、bench2 或 bench3 的结果目录")
     if quant:
         for label, case in cases.items():
             saved = rows.get((label, "speed"), {})
@@ -159,7 +203,7 @@ def communication(path, world):
     data = list(read_csv(path / "communication.csv"))
     if len(data) != world or {int(r["rank"]) for r in data} != set(range(world)):
         raise ValueError("通信表缺卡或有重复 rank")
-    if any(int(r["nccl_kernel_count"]) <= 0 for r in data):
+    if world > 1 and any(int(r["nccl_kernel_count"]) <= 0 for r in data):
         raise ValueError("部分卡没有 NCCL 记录")
     largest = max(data, key=lambda r: number(r["nccl_only_ms"]))
     result = dict(nccl_rank=int(largest["rank"]), nccl_only_max_ms=number(largest["nccl_only_ms"]))
@@ -185,15 +229,22 @@ def speed(row):
 
 def summarize(root, case, num, records):
     out = dict(id=num, resolution=f"{case.height}x{case.width}", **asdict(case), case=case.label)
+    world = case.sp * case.tp
     notes = []
     for phase in PHASES:
         path = root / case.label / phase
         row = records.get((case.label, phase), {})
         status = row.get("status") or ("未完成" if path.exists() else "无记录")
+        if row.get("warning") and row["warning"] not in notes:
+            notes.append(row["warning"])
+        if status == "UNSUPPORTED":
+            out[phase] = status
+            if row.get("reason") and row["reason"] not in notes:
+                notes.append(row["reason"])
+            continue
         error = row.get("error") or row.get("reason") or ""
         if status == "ok":
             try:
-                world = case.sp * case.tp
                 if phase == "speed":
                     out.update(speed(row))
                     if "peak_allocated_gib" not in out:
@@ -218,12 +269,12 @@ def summarize(root, case, num, records):
     if case.tp > 1:
         out.pop("avg_sp_send_gib", None)
     if isinstance(case, QuantCase) and out["speed"] == "ok" and (case.kv_precision == "int8" or case.history != "full"):
-        audits = [read_metrics(root / case.label / "speed", f"*.kv.rank{i}.json") for i in range(case.sp)]
+        audits = [read_metrics(root / case.label / "speed", f"*.kv.rank{i}.json") for i in range(world)]
         if case.kv_precision == "int8":
             count = sum(bool(a.get("int8_kv") and a.get("kv_storage_format") == "int8") for a in audits)
             out["kv_int8_verified_ranks"] = count
-            if count != case.sp:
-                notes.append(f"INT8 KV 审计仅确认 {count}/{case.sp} 卡")
+            if count != world:
+                notes.append(f"INT8 KV 审计仅确认 {count}/{world} 卡")
         if all(audits):
             try:
                 out["max_gpu_kv_storage_gib"] = max(number(a["gpu_kv_storage_bytes"]) for a in audits) / 2**30
@@ -232,8 +283,8 @@ def summarize(root, case, num, records):
         if case.history != "full":
             verified = [a for a in audits if a.get("history_sampling") == case.history]
             out["history_verified_ranks"] = len(verified)
-            if len(verified) != case.sp:
-                notes.append(f"历史策略审计仅确认 {len(verified)}/{case.sp} 卡")
+            if len(verified) != world:
+                notes.append(f"历史策略审计仅确认 {len(verified)}/{world} 卡")
             elif case.history != "recent":
                 try:
                     out["cpu_archive_gib_sum"] = sum(number(a["cpu_archive_bytes"]) for a in audits) / 2**30
@@ -247,29 +298,44 @@ def summarize(root, case, num, records):
     return out
 
 
+def comparison_bases(c):
+    if isinstance(c, GridCase):
+        if c.rollout == "chunk_ar" and not c.sparse:
+            return [("Dense · SegAR → ChunkAR", replace(c, rollout="seg_ar"))]
+        if c.rollout == "seg_ar" and c.sparse:
+            return [("SegAR · Dense → Sparse", replace(c, sparse=False))]
+        return []
+    candidates = []
+    if isinstance(c, QuantCase):
+        if c.dit_cpu == "decode":
+            if c.sp > 2:
+                candidates.append((f"SP{c.sp//2} → SP{c.sp}", replace(c, sp=c.sp//2)))
+            if c.tp > 2:
+                candidates.append((f"TP{c.tp//2} → TP{c.tp}", replace(c, tp=c.tp//2)))
+        if c.dit_precision == "int8":
+            candidates.append(("DiT 权重 BF16 → INT8", replace(c, dit_precision="bf16")))
+        if c.kv_precision == "int8":
+            candidates.append(("KV 缓存 BF16 → INT8", replace(c, kv_precision="bf16")))
+    if c.stream:
+        candidates.append(("开启 Streaming", replace(c, stream=False)))
+    if not c.text_cpu:
+        candidates.append(("关闭文本卸载", replace(c, text_cpu=True)))
+    if not c.vae_cpu:
+        candidates.append(("关闭 VAE 卸载", replace(c, vae_cpu=True)))
+    if c.dit_cpu != "phase" and c.tp == 1:
+        candidates.append(("DiT phase → " + c.dit_cpu, replace(c, dit_cpu="phase")))
+    if c.tp > 1:
+        candidates.append((f"SP{c.tp} → TP{c.tp}", replace(c, sp=c.tp, tp=1)))
+    if c.tile and not isinstance(c, QuantCase):
+        candidates.append((f"Tile 0 → {c.tile}", replace(c, tile=0)))
+    return candidates
+
+
 def comparisons(cases, rows):
     """Compare only matching cases, retaining unavailable pairs in the table."""
     pairs = []
     for c in cases:
-        candidates = []
-        if isinstance(c, QuantCase):
-            if c.dit_precision == "int8":
-                candidates.append(("DiT 权重 BF16 → INT8", replace(c, dit_precision="bf16")))
-            if c.kv_precision == "int8":
-                candidates.append(("KV 缓存 BF16 → INT8", replace(c, kv_precision="bf16")))
-        if c.stream:
-            candidates.append(("开启 Streaming", replace(c, stream=False)))
-        if not c.text_cpu:
-            candidates.append(("关闭文本卸载", replace(c, text_cpu=True)))
-        if not c.vae_cpu:
-            candidates.append(("关闭 VAE 卸载", replace(c, vae_cpu=True)))
-        if c.dit_cpu != "phase" and c.tp == 1:
-            candidates.append(("DiT phase → " + c.dit_cpu, replace(c, dit_cpu="phase")))
-        if c.tp > 1:
-            candidates.append((f"SP{c.tp} → TP{c.tp}", replace(c, sp=c.tp, tp=1)))
-        if c.tile and not isinstance(c, QuantCase):
-            candidates.append((f"Tile 0 → {c.tile}", replace(c, tile=0)))
-        for name, base in candidates:
+        for name, base in comparison_bases(c):
             if base not in rows:
                 continue
             a, b = rows[base], rows[c]
@@ -278,14 +344,23 @@ def comparisons(cases, rows):
                         baseline_case=base.label, target_case=c.label)
             if isinstance(c, QuantCase):
                 pair.update(history=c.history, past_frames=c.past_frames, gamma=c.gamma,
+                            baseline_sp=base.sp, baseline_tp=base.tp, target_sp=c.sp, target_tp=c.tp,
                             baseline_dit=base.dit_precision, target_dit=c.dit_precision,
                             baseline_kv=base.kv_precision, target_kv=c.kv_precision,
                             baseline_stream=base.stream, target_stream=c.stream,
                             baseline_offload=base.dit_cpu, target_offload=c.dit_cpu)
+            keys = (*SIGNATURE, "overlap")
+            if isinstance(c, GridCase):
+                keys = SIGNATURE
+                if c.rollout != base.rollout:
+                    keys = tuple(k for k in keys if k != "chunk_latents")
             if a["speed"] != "ok" or b["speed"] != "ok":
                 pair["status"] = f'{a["speed"]} → {b["speed"]}'
-            elif any(a.get(k) in (None, "") or a.get(k) != b.get(k) for k in (*SIGNATURE, "overlap")):
+            elif any(a.get(k) in (None, "") or a.get(k) != b.get(k) for k in keys):
                 pair["status"] = "输入或尺寸不一致 / 信息不全"
+            elif isinstance(c, GridCase) and c.rollout == "chunk_ar" and (
+                    not b.get("chunks") or not b.get("segments") or b["chunks"] == b["segments"]):
+                pair["status"] = "未实际拆块或缺少块数"
             else:
                 ratio = b["generated_fps"] / a["generated_fps"]
                 pair.update(status="ok", speedup=ratio, fps_change_pct=(ratio - 1) * 100)
@@ -547,11 +622,17 @@ def case_detail(root, row, pairs):
                                   for k, label in cards) + "</header>"
     html += table("运行状态", "目录 " + escape(row["case"]), [row],
                   [("speed", "测速"), ("modules", "模块"), ("operators", "算子与通信"), ("notes", "诊断")])
-    html += table("配置与生成结果", "文本和 VAE 的 1 表示开启 CPU 卸载。首帧从 AR 开始计时。空值表示没有记录。",
+    statuses = {row[p] for p in PHASES}
+    if "UNSUPPORTED" in statuses and statuses <= {"UNSUPPORTED", "无记录"}:
+        return html + "<section><p>原生稀疏注意力要求 cache_txt=True，实验一跳过 ChunkAR + Sparse，未执行推理。</p></section>"
+    hint = ("实验一为整片解码，逐块 AR 计时不含最终 VAE 解码。"
+            if "rollout" in row else "文本和 VAE 的 1 表示开启 CPU 卸载。首帧从 AR 开始计时。空值表示没有记录。")
+    decode = [] if "rollout" in row else [("first_frame_ar_s","首帧 s"), ("blocking_decode_s","阻塞解码 s"),
+                                          ("overlap","Tile 重叠 px")]
+    html += table("配置与生成结果", hint,
                   [row], [("actual_hw","实际尺寸"), ("seed","Seed"), ("steps","去噪步数"), ("frames","输出帧"),
-                          ("playback_fps","播放 FPS"), ("seconds","总秒数"), ("first_frame_ar_s","首帧 s"),
-                          ("blocking_decode_s","阻塞解码 s"), ("segments","段数"), ("chunks","块数"),
-                          ("tokens_per_latent","每 latent 的 Token"), ("overlap","Tile 重叠 px")])
+                          ("playback_fps","播放 FPS"), ("seconds","总秒数"), *decode,
+                          ("segments","段数"), ("chunks","块数"), ("tokens_per_latent","每 latent 的 Token")])
     html += (f'<section><h2>序列长度</h2><p>Segment latent 长度　{display(row.get("segment_latents"))}</p>'
              f'<p>Chunk latent 长度　{display(row.get("chunk_latents"))}</p>'
              f'<p>输入哈希　{display(row.get("prompt_sha256"))}</p></section>')
@@ -612,6 +693,11 @@ def render(root, rows, pairs, warnings):
             text, info = "暂无有效测速", "检查下方状态表"
         cards.append(f"<article>{res} / 最高观测值<strong>{text}</strong>{info}</article>")
     for r in rows:
+        if "rollout" in r:
+            mode = "SegAR" if r["rollout"] == "seg_ar" else "ChunkAR"
+            attention = "Sparse" if r["sparse"] else "Dense"
+            r["config"] = f'{mode} · {attention} · SP{r["sp"]} TP{r["tp"]}'
+            continue
         r["config"] = (f'SP{r["sp"]} TP{r["tp"]} · ' + ("流式" if r["stream"] else "整片")
                        + f' · 文本{int(r["text_cpu"])} DiT {r["dit_cpu"]} VAE{int(r["vae_cpu"])} · Tile {r["tile"]}')
         if "dit_precision" in r:
@@ -658,20 +744,33 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
              f'<header>{"".join(cards)}</header>')
     page += "".join(f'<p class="warn">{escape(w)}</p>' for w in dict.fromkeys(warnings))
     page += f'<label>表格按请求尺寸筛选 <select id="res"><option value="">全部</option>{options}</select></label>'
+    if "rollout" in rows[0]:
+        page += table("5090 实验一 · SegAR 与 ChunkAR", "固定编号包含两组原生不支持的 ChunkAR + Sparse。"
+                      "每个尺寸以 SegAR Dense 为基准，分别比较稀疏注意力和分块生成。块长单位为 latent 帧。",
+                      rows, ids + [("config","配置"), ("speed","测速"), ("generated_fps","FPS"),
+                                   ("seconds","秒"), ("peak_allocated_gib","峰值 GiB"), ("segments","段数"),
+                                   ("chunks","块数"), ("tokens_per_latent","每 latent 的 Token"),
+                                   ("segment_latents","段长"), ("chunk_latents","块长"),
+                                   ("max_q_slots","最大 Q"), ("max_kv_slots","最大 KV")])
     if "dit_precision" in rows[0]:
-        page += table("Bench3 · 量化实验", "精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
-                      "审计卡数来自实际 INT8 KV 记录，缺失值不代表零。所有组均为 SP8。",
-                      rows, ids + [("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
+        page += table("Bench3 · 量化与并行实验", "精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
+                      "用卡数为 SP × TP。TP 仅使用 BF16 权重。审计卡数来自实际 INT8 KV 记录，缺失值不代表零。",
+                      rows, ids + [("sp","SP"), ("tp","TP"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
                                    ("past_frames","帧预算"), ("gamma","γ"), ("history_verified_ranks","策略确认卡数"),
                                    ("cpu_archive_gib_sum","CPU 归档合计 GiB"), ("stream","流式"),
                                    ("dit_cpu","DiT 卸载"), ("speed","测速"), ("generated_fps","FPS"),
                                    ("peak_allocated_gib","峰值 GiB"), ("kv_int8_verified_ranks","INT8 KV 确认卡数"),
                                    ("max_gpu_kv_storage_gib","单卡最大 KV 存储 GiB")])
-    page += table("01　生成速度与显存", "同尺寸按 FPS 降序。最高值仅作定位，比较前核对实际尺寸、输入和卡数。文本与 VAE 的 1 表示开启卸载。首帧从 AR 开始计时，空白不代表零。",
+    hint = "同尺寸按 FPS 降序。最高值仅作定位，比较前核对实际尺寸、输入和卡数。"
+    decode = []
+    if "rollout" not in rows[0]:
+        hint += "文本与 VAE 的 1 表示开启卸载。首帧从 AR 开始计时，空白不代表零。"
+        decode = [("first_frame_ar_s","首帧 s"), ("blocking_decode_s","阻塞解码 s")]
+    page += table("01　生成速度与显存", hint,
                   sorted(rows, key=lambda r: (-r["height"], -r.get("generated_fps", 0))),
                   ids + [("config","配置"), ("speed","测速"), ("actual_hw","实际尺寸"), ("generated_fps","FPS"),
                          ("realtime_ratio","实时倍率"), ("peak_allocated_gib","峰值 GiB"), ("seconds","秒"),
-                         ("first_frame_ar_s","首帧 s"), ("blocking_decode_s","阻塞解码 s"),
+                         *decode,
                          ("max_q_slots","最大 Q"), ("max_kv_slots","最大 KV")])
     page += table("02　需要核查的轮次", "无记录可能是仅测速或尚未启动。未完成可能仍在运行。错误分类来自日志末尾和汇总信息，请核对 实验名/轮次/run.log。",
                   bad, ids + [("speed","speed"), ("modules","modules"), ("operators","operators"), ("notes","诊断与缺失"), ("case","实验名")])
@@ -759,7 +858,7 @@ def export(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="bench2 or bench3 output directory")
+    parser.add_argument("root", type=Path, help="benchmark_5090, bench2 or bench3 output directory")
     try:
         export(parser.parse_args().root)
     except IO_ERRORS as exc:

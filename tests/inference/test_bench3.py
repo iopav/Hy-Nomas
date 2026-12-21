@@ -12,14 +12,22 @@ import report
 
 def test_matrix(tmp_path, capsys):
     cases = list(bench3.QuantCase.matrix())
-    assert len(cases) == len({c.label for c in cases}) == 32
-    assert [c.height for c in cases] == [720] * 16 + [480] * 16
+    assert len(cases) == len({c.label for c in cases}) == 68
+    assert [c.height for c in cases[:32]] == [720] * 16 + [480] * 16
+    assert list(bench3.QuantCase.matrix("quant")) == cases[:32]
+    assert list(bench3.QuantCase.matrix("tp")) == cases[32:56]
+    assert list(bench3.QuantCase.matrix("sp-int8")) == cases[56:]
+    assert list(bench3.QuantCase.matrix("parallel")) == cases[32:]
+    for kv in ("bf16", "int8"):
+        assert {bench2.Case.label.fget(c) for c in cases[32:56] if c.kv_precision == kv} == {
+            c.label for c in bench2.matrix("tp", 0)}
+    assert all(c.tp == 1 and c.dit_precision == "int8" for c in cases[56:])
     assert bench3.main(["--dry-run"]) == 0
-    assert "[96/96]" in capsys.readouterr().out
+    assert "[204/204]" in capsys.readouterr().out
     args = SimpleNamespace(bf16="base", int8="quant", config="cfg", overlap=64, seed=42, overrides=[])
     for case in cases:
         cmd = bench3.command(case, "speed", tmp_path, args)
-        assert cmd[3:7] == ["--sp-size", "8", "--tp-size", "1"]
+        assert cmd[3:7] == ["--sp-size", str(case.sp), "--tp-size", str(case.tp)]
         opts = dict(x.split("=", 1) for x in cmd[7:])
         assert len(opts) == len(cmd[7:])
         assert opts["dit_weight"] == ("quant" if case.dit_precision == "int8" else "base")
@@ -29,12 +37,15 @@ def test_matrix(tmp_path, capsys):
         assert opts["inference.seg_ar_segment_vae_decode"] == opts["model.vae.stable_prefix_streaming"]
         assert opts["model.vae.vae_precision"] == "bf16"
         assert opts["model.vae.cpu_offload"] == opts["parallelism.text_encoder_cpu_offload"] == "true"
-        assert opts["parallelism.dit_cpu_offload_for_decode"] == "false"
+        assert opts["parallelism.dit_cpu_offload_for_decode"] == str(case.dit_cpu == "decode").lower()
+        if case.tp > 1:
+            assert case.sp == 1 and case.dit_precision == "bf16"
+            assert opts["parallelism.dit_cpu_offload"] == "false"
     assert [(c.dit_precision, c.kv_precision) for c in cases[:4]] == [
         ("bf16","bf16"), ("int8","bf16"), ("bf16","int8"), ("int8","int8")]
 
 
-@pytest.mark.parametrize("opts", [["--case", "33"], ["--bf16", "x", "--int8", "x"],
+@pytest.mark.parametrize("opts", [["--case", "69"], ["--suite", "tp", "--case", "1"], ["--bf16", "x", "--int8", "x"],
                                   ["--", "model.vae.cutlass_fp8=true"],
                                   ["--", "inference.kv_cache_quantization=none"]])
 def test_rejected(opts):
@@ -57,6 +68,8 @@ def test_resume_and_report(tmp_path, monkeypatch):
     calls = []
 
     def launch(cmd, env, stdout, **kwargs):
+        world = int(cmd[4]) * int(cmd[6])
+        assert env["CUDA_VISIBLE_DEVICES"] == ",".join(map(str, range(world)))
         opts = dict(item.split("=", 1) for item in cmd[7:])
         assert len(opts) == len(cmd[7:])
         assert opts["inference.prompt"] == "demo.json" and opts["inference.seed"] == "17"
@@ -73,40 +86,57 @@ def test_resume_and_report(tmp_path, monkeypatch):
                     input_boundaries=[0, 4], prompt_sha256="a", video_fps=24,
                     generated_fps=12 if quant else 10, total_seconds=4/(12 if quant else 10),
                     peak_allocated_gib=18 if quant else 23,
-                    ranks=[dict(rank=i, sparse_calls=0, ar_chunk_ms=[3]) for i in range(8)],
+                    ranks=[dict(rank=i, sparse_calls=0, ar_chunk_ms=[3]) for i in range(world)],
                     chunks=[dict(segment=0, segment_latents=1, chunk_latents=1, tokens_per_latent=390,
                                  video_tokens=390, q_slots=391, kv_slots=391)])
         (folder / "a.performance.json").write_text(json.dumps(data))
-        if len(calls) == 3:
-            for rank in range(8):
+        if opts["inference.kv_cache_quantization"] == "int8":
+            for rank in range(world):
                 (folder / f"a.kv.rank{rank}.json").write_text(json.dumps(
                     dict(int8_kv=True, kv_storage_format="int8", gpu_kv_storage_bytes=2**30)))
 
     monkeypatch.setattr(subprocess, "run", launch)
     assert bench3.main(["--speed-only", "--from-run", str(src), "--output", str(root)]) == 1
-    assert len(calls) == 32 and (root / "bench3.json").is_file()
+    assert len(calls) == 68 and (root / "bench3.json").is_file()
     report.export(root)
     out = root / "report"
     rows = list(report.read_csv(out / "results.csv"))
-    assert len(rows) == 32 and rows[4]["speed"] == "OOM"
+    assert len(rows) == 68 and rows[4]["speed"] == "OOM"
+    assert rows[39]["kv_int8_verified_ranks"] == "2" and rows[43]["kv_int8_verified_ranks"] == "8"
     assert rows[2]["kv_int8_verified_ranks"] == "8" and float(rows[2]["max_gpu_kv_storage_gib"]) == 1
     pairs = list(report.read_csv(out / "comparisons.csv"))
-    assert len(pairs) == 64
+    assert len(pairs) == 138
+    assert any(p["baseline"] == "37" and p["target"] == "38" and p["status"] == "ok" for p in pairs)
+    assert any(p["baseline"] == "57" and p["target"] == "58" and p["status"] == "ok" for p in pairs)
     pair = next(r for r in pairs if r["baseline"] == "1" and r["target"] == "2")
     assert float(pair["speedup"]) == 1.2 and float(pair["delta_gib"]) == -5
     assert all(not r["speedup"] for r in pairs if "5" in (r["baseline"], r["target"]))
     page = (out / "index.html").read_text(encoding="utf-8")
     assert "权重 INT8 / KV BF16" in page and "KV 缓存 BF16 → INT8" in page
     assert bench3.main(["--resume", str(root), "--speed-only"]) == 0
-    assert len(calls) == 33 and calls[-1] == calls[4]
+    assert len(calls) == 69 and calls[-1] == calls[4]
     with pytest.raises(SystemExit):
         bench3.main(["--resume", str(root), "--history", "uniform", "--dry-run"])
+
+
+def test_legacy_suite_and_parallel_preview(tmp_path, capsys):
+    cfg = tmp_path / "preset.yaml"
+    cfg.write_text("name: test")
+    (tmp_path / "bench3.json").write_text(json.dumps({"config": str(cfg)}))
+    assert bench3.main(["--resume", str(tmp_path), "--dry-run"]) == 0
+    assert "[96/96]" in capsys.readouterr().out
+    assert len(report.load_run(tmp_path)[0]) == 32
+    assert bench3.main(["--suite", "parallel", "--dry-run"]) == 0
+    assert "[108/108]" in capsys.readouterr().out
+    assert bench3.main(["--suite", "tp", "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert "[72/72]" in preview and "INT8 DiT:" not in preview
 
 
 @pytest.mark.parametrize("policy", bench3.HISTORY)
 def test_history_policy(policy, monkeypatch):
     def inspect(args, parser, root, jobs, devices, env):
-        assert len(jobs) == 96
+        assert len(jobs) == 204
         for case, _, _, _, cmd in jobs:
             opts = dict(item.split("=", 1) for item in cmd[7:])
             assert len(opts) == len(cmd[7:])

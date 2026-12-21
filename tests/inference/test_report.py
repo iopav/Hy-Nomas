@@ -91,6 +91,59 @@ def test_wrong_directory(tmp_path):
         report.export(tmp_path)
 
 
+def test_grid_report(tmp_path):
+    base = report.GridCase(720, 1280, "seg_ar", False)
+    sparse = report.replace(base, sparse=True)
+    chunk = report.replace(base, rollout="chunk_ar")
+    unsupported = report.replace(chunk, sparse=True)
+    rows = [speed(base, segments=1, chunks=1), speed(sparse, 18, segments=1, chunks=1),
+            speed(chunk, 9, segments=1, chunks=2, chunk_latents="[15, 15]"),
+            dict(case=unsupported.label, phase="speed", status="UNSUPPORTED", reason="cache_txt=True"),
+            dict(case="480x832_seg_ar_dense", phase="speed", status="failed", error="CUDA out of memory")]
+    for row in rows:
+        row.pop("overlap", None)
+    for phase in report.PHASES:
+        path = tmp_path / base.label / phase
+        path.mkdir(parents=True)
+        (path / "command.json").write_text(json.dumps({"argv": ["bash", "run", "--sp-size", "8"]}))
+        if phase != "speed":
+            rows.append(dict(case=base.label, phase=phase, status="ok"))
+    bench2.write_csv(tmp_path / base.label / "modules/rank_stages.csv", [
+        dict(rank=i, stage="denoise", rank_total_s=10+i, exclusive_s=6+i) for i in range(8)])
+    bench2.write_csv(tmp_path / base.label / "operators/communication.csv", [
+        dict(rank=i, nccl_kernel_count=2, nccl_union_ms=8+i, nccl_only_ms=3+i,
+             overlap_other_kernels_ms=5, nccl_pct_kernel_busy=30) for i in range(8)])
+    bench2.write_csv(tmp_path / "summary.csv", rows)
+    report.export(tmp_path)
+    out = results(tmp_path)
+    assert len(out) == 8 and out[0]["module_rank"] == out[0]["nccl_rank"] == "7"
+    assert out[3]["speed"] == "UNSUPPORTED" and out[4]["speed"] == "OOM"
+    assert out[5]["speed"] == "无记录"
+    pairs = results(tmp_path, "comparisons.csv")
+    assert len(pairs) == 4 and [float(p["speedup"]) for p in pairs[:2]] == [1.5, .75]
+    assert not pairs[2]["speedup"]
+    page = (tmp_path / "report/index.html").read_text(encoding="utf-8")
+    assert page.count("<template ") == 8 and "逐卡 Top 10" in page and "Rank 7" in page
+    assert "SegAR · Sparse" in page and "ChunkAR · Dense" in page and "cache_txt=True" in page
+
+
+def test_grid_partial_and_comparison_guards(tmp_path):
+    base = report.GridCase(720, 1280, "seg_ar", False)
+    path = tmp_path / base.label / "speed"
+    path.mkdir(parents=True)
+    (path / "command.json").write_text('{"argv":["--sp-size","4"]}')
+    report.export(tmp_path)
+    assert results(tmp_path)[0]["speed"] == "未完成"
+    bench2.write_csv(tmp_path / "fps.csv", [
+        speed(base), speed(report.replace(base, sparse=True), seed=99),
+        speed(report.replace(base, rollout="chunk_ar"), segments=1, chunks=1)])
+    report.export(tmp_path)
+    assert results(tmp_path)[0]["sp"] == "4"
+    pairs = results(tmp_path, "comparisons.csv")
+    assert "不一致" in pairs[0]["status"] and "未实际拆块" in pairs[1]["status"]
+    assert all(not p["speedup"] for p in pairs)
+
+
 def test_case_detail(tmp_path):
     a, b = list(bench2.matrix("all", 0))[:2]
     bench2.write_csv(tmp_path / "summary.csv", [

@@ -1,4 +1,4 @@
-"""Eight-GPU SP8 weight and KV storage benchmark. No TP or sparse attention."""
+"""Dense SegAR weight, KV storage and SP/TP benchmarks on 2, 4 or 8 GPUs."""
 import argparse
 import csv
 from dataclasses import asdict, dataclass, replace
@@ -18,7 +18,7 @@ from benchmark_5090 import collect
 
 HISTORY = ("full", "recent", "uniform", "recent_mix_uniform", "temporal_context")
 SAVED_KEYS = ("config", "seed", "tile", "overlap", "no_warmup", "overrides", "case",
-              "bf16", "int8", "history", "past_frames", "gamma")
+              "bf16", "int8", "history", "past_frames", "gamma", "suite")
 
 @dataclass(frozen=True)
 class QuantCase(bench2.Case):
@@ -36,15 +36,28 @@ class QuantCase(bench2.Case):
 
     @classmethod
     def matrix(cls, suite="all", tile=0):
-        if suite != "all":
-            raise ValueError("bench3 uses one fixed quantization matrix")
+        if suite not in ("all", "quant", "tp", "sp-int8", "parallel"):
+            raise ValueError("Unknown bench3 suite")
         cases = {}
         for (h, w), dit, stream, kv, weights in itertools.product(
                 [(720, 1280), (480, 832)], ["phase", "off"], [False, True],
                 ["bf16", "int8"], ["bf16", "int8"]):
             case = cls(h, w, tile, stream=stream, dit_cpu=dit, dit_precision=weights, kv_precision=kv)
             cases[case] = ["quant"]
-        return cases
+        # Preserve IDs 1..32. Match bench2's decode-only offload and whole-video decode.
+        for h, w in ((720, 1280), (480, 832)):
+            for kv in ("bf16", "int8"):
+                for n in (2, 4, 8):
+                    for sp, tp in ((n, 1), (1, n)):
+                        cases[cls(h, w, tile, sp=sp, tp=tp, dit_cpu="decode", kv_precision=kv)] = ["tp"]
+        # Native TP rejects quantized DiT weights. W8 scaling is SP-only.
+        for h, w in ((720, 1280), (480, 832)):
+            for kv in ("bf16", "int8"):
+                for n in (2, 4, 8):
+                    cases[cls(h, w, tile, sp=n, dit_cpu="decode", dit_precision="int8",
+                              kv_precision=kv)] = ["sp-int8"]
+        return {c: tags for c, tags in cases.items()
+                if suite == "all" or suite in tags or (suite == "parallel" and "quant" not in tags)}
 
     @staticmethod
     def prepare(args, cases):
@@ -162,6 +175,7 @@ def reuse_inputs(args):
 def restore(args):
     root = args.resume
     saved = json.loads((root / "bench3.json").read_text(encoding="utf-8"))
+    saved.setdefault("suite", "quant")  # Older runs contain only the original 32 cases.
     for key in SAVED_KEYS:
         if key in saved:
             if key != "case" and getattr(args, key) not in (None, [], saved[key]):
@@ -180,6 +194,8 @@ def main(argv=None):
     parser.add_argument("--bf16", help="BF16 DiT checkpoint, defaults to dit_weight from --from-run")
     parser.add_argument("--int8", help="W8 DiT safetensors or manifest directory")
     parser.add_argument("--case", type=int, help="one case number in the full matrix")
+    parser.add_argument("--suite", choices=("all", "quant", "tp", "sp-int8", "parallel"),
+                        help="all (default), original quant, BF16 SP/TP, W8 SP, or both parallel suites")
     parser.add_argument("--config")
     parser.add_argument("--from-run", type=Path, help="previous grid directory or command.json")
     dest = parser.add_mutually_exclusive_group()
@@ -204,6 +220,7 @@ def main(argv=None):
             reuse_inputs(args)
 
         args.tile = args.tile or 0
+        args.suite = args.suite or "all"
         args.overlap = 64 if args.overlap is None else args.overlap
         args.no_warmup = bool(args.no_warmup)
         args.config = args.config or "configs/experiment/inference_5090.yaml"
@@ -225,13 +242,15 @@ def main(argv=None):
         elif args.gamma is not None:
             parser.error("--gamma is only supported with temporal_context")
         print(f"History: {args.history}, past_frames={args.past_frames}, gamma={args.gamma}")
-        cases = {replace(c, history=args.history, past_frames=args.past_frames, gamma=args.gamma): groups
-                 for c, groups in QuantCase.matrix(tile=args.tile).items()}
+        cases = QuantCase.matrix(args.suite, tile=args.tile)
         if args.case is not None:
-            if not 1 <= args.case <= len(cases):
-                parser.error(f"Use --case 1..{len(cases)}")
-            selected = list(cases)[args.case - 1]
+            full = list(QuantCase.matrix(tile=args.tile))
+            if not 1 <= args.case <= len(full) or full[args.case - 1] not in cases:
+                parser.error(f"Use a global --case 1..{len(full)} belonging to the selected suite")
+            selected = full[args.case - 1]
             cases = {selected: cases[selected]}
+        cases = {replace(c, history=args.history, past_frames=args.past_frames, gamma=args.gamma): groups
+                 for c, groups in cases.items()}
         QuantCase.prepare(args, cases)
         if args.overlap < 0 or args.overlap % 32 or any(
                 c.tile % 32 or (c.tile and c.tile <= args.overlap) for c in cases):
@@ -249,9 +268,10 @@ def main(argv=None):
     for key in ("HY_PROFILE_DIR", "HY_INFER_SAVE_FINAL_LATENTS_PATH"):
         env.pop(key, None)
     devices = [d.strip() for d in env.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")]
+    required = max(c.sp * c.tp for c in cases)
+    if not args.dry_run and (len(set(devices[:required])) != required or "" in devices[:required]):
+        parser.error(f"{required} distinct visible GPUs required")
     if not args.dry_run:
-        if len(devices) < 8 or len(set(devices[:8])) != 8 or "" in devices[:8]:
-            parser.error("Eight distinct visible GPUs required")
         if not Path(args.config).is_file():
             parser.error(f"Missing {args.config}. Specify --config configs/experiment/<preset>.yaml")
         if not args.resume:
