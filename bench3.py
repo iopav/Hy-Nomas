@@ -175,10 +175,10 @@ def reuse_inputs(args):
 def restore(args):
     root = args.resume
     saved = json.loads((root / "bench3.json").read_text(encoding="utf-8"))
-    saved.setdefault("suite", "quant")  # Older runs contain only the original 32 cases.
+    # Legacy full runs did not record a suite. Let main select today's full matrix.
     for key in SAVED_KEYS:
         if key in saved:
-            if key != "case" and getattr(args, key) not in (None, [], saved[key]):
+            if key not in ("suite", "case") and getattr(args, key) not in (None, [], saved[key]):
                 raise ValueError(f"Cannot change {key} during resume")
             if getattr(args, key) in (None, []):
                 setattr(args, key, saved[key])
@@ -200,7 +200,7 @@ def main(argv=None):
     parser.add_argument("--from-run", type=Path, help="previous grid directory or command.json")
     dest = parser.add_mutually_exclusive_group()
     dest.add_argument("--output", type=Path)
-    dest.add_argument("--resume", type=Path, help="reuse a bench3 directory, retry failed or incomplete passes")
+    dest.add_argument("--resume", type=Path, help="fill new cases and retry failed or incomplete passes in place")
     parser.add_argument("--tile", type=int)
     parser.add_argument("--overlap", type=int)
     parser.add_argument("--seed", type=int)
@@ -327,9 +327,18 @@ def run_jobs(args, parser, root, jobs, devices, env):
                 print(f"SKIP completed {path}", flush=True)
                 continue
         pending.append((case, groups, phase, path, cmd, settings))
-    if not args.dry_run and not (root / "bench3.json").exists():
+    manifest = root / "bench3.json"
+    if not args.dry_run and not manifest.exists():
         saved = {k: vars(args)[k] for k in SAVED_KEYS}
-        (root / "bench3.json").write_text(json.dumps(saved, indent=2), encoding="utf-8")
+        manifest.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    elif not args.dry_run and args.suite == "all" and args.case is None:
+        # Publish the expanded scope for report.py only after validating existing jobs.
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        if saved.get("suite") != "all":
+            saved["suite"] = "all"
+            temp = manifest.with_suffix(".json.tmp")
+            temp.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+            temp.replace(manifest)
     failed_speed = set()
     for i, (case, groups, phase, path, cmd, settings) in enumerate(pending, 1):
         world = case.sp * case.tp

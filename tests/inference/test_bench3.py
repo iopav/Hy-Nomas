@@ -124,13 +124,67 @@ def test_legacy_suite_and_parallel_preview(tmp_path, capsys):
     cfg.write_text("name: test")
     (tmp_path / "bench3.json").write_text(json.dumps({"config": str(cfg)}))
     assert bench3.main(["--resume", str(tmp_path), "--dry-run"]) == 0
-    assert "[96/96]" in capsys.readouterr().out
+    assert "[204/204]" in capsys.readouterr().out
     assert len(report.load_run(tmp_path)[0]) == 32
+    assert bench3.main(["--resume", str(tmp_path), "--suite", "quant", "--dry-run"]) == 0
+    assert "[96/96]" in capsys.readouterr().out
     assert bench3.main(["--suite", "parallel", "--dry-run"]) == 0
     assert "[108/108]" in capsys.readouterr().out
     assert bench3.main(["--suite", "tp", "--dry-run"]) == 0
     preview = capsys.readouterr().out
     assert "[72/72]" in preview and "INT8 DiT:" not in preview
+
+
+def test_resume_legacy_full_grid(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "preset.yaml"
+    cfg.write_text("test")
+    root = tmp_path / "run"
+    for name in ("bf16", "int8"):
+        (tmp_path / name).touch()
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    launches = []
+
+    def launch(cmd, env, **kwargs):
+        path = Path(next(x.split("=", 1)[1] for x in cmd if x.startswith("inference.save_path=")))
+        launches.append(path)
+        assert "inference.sliding_window.past_frames=12" in cmd
+        assert "inference.seed=17" in cmd
+        assert int(cmd[6]) == 1 or "inference.dit_weight_quantization=none" in cmd
+        files = ["chunks.csv", "segments.csv", "a.performance.json"]
+        if path.name == "modules":
+            files += ["rank_stages.csv", "rank_timings.md"]
+        if path.name == "operators":
+            files.append("communication.csv")
+            for i in range(int(cmd[4]) * int(cmd[6])):
+                files += [f"traffic.rank{i}.json", f"sample.rank{i}.cpu_self.txt",
+                          f"sample.rank{i}.cuda_self.txt", f"sample.rank{i}.chrome_trace.json.gz"]
+        for name in files:
+            (path / name).write_text("test")
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    monkeypatch.setattr(bench3, "collect", lambda path, *a: dict(
+        seed=17, prompt_sha256="abc", steps=8, frames=120, playback_fps=24, segment_latents="[30]",
+        chunk_latents="[30]", actual_hw=path.parent.name.split("_")[0], seconds=10,
+        generated_fps=12, peak_allocated_gib=25))
+    assert bench3.main(["--suite", "quant", "--config", str(cfg), "--output", str(root),
+                        "--bf16", str(tmp_path / "bf16"), "--int8", str(tmp_path / "int8"),
+                        "--seed", "17", "--history", "uniform", "--past-frames", "12"]) == 0
+    manifest = root / "bench3.json"
+    saved = json.loads(manifest.read_text())
+    assert len(launches) == 96
+    assert bench3.main(["--resume", str(root)]) == 0 and len(launches) == 96
+    saved.pop("suite")
+    manifest.write_text(json.dumps(saved))
+    capsys.readouterr()
+    resume = ["--resume", str(root)]
+    assert bench3.main([*resume, "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert preview.count("SKIP completed") == 96 and "[108/108]" in preview
+    assert json.loads(manifest.read_text()) == saved
+    assert bench3.main(resume) == 0
+    assert len(set(launches)) == len(launches) == 204
+    assert len(report.load_run(root)[0]) == 68
+    assert bench3.main(resume) == 0 and len(launches) == 204
 
 
 @pytest.mark.parametrize("policy", bench3.HISTORY)

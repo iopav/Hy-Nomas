@@ -45,12 +45,15 @@ Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。默认
 | 57–59 | 63–65 | INT8 / BF16 | SP2、SP4、SP8 |
 | 60–62 | 66–68 | INT8 / INT8 | SP2、SP4、SP8 |
 
-旧版目录用 `--resume` 保持原范围。只补跑新增 36 组可用以下命令，旧任务采用窗口策略时还需重复指定原来的历史参数、Tile 等配置。`--from-run` 复用输入和权重路径，不复制整个实验设置。
+旧版 32 组全量目录直接用 `--resume` 原地补齐到 68 组。脚本恢复权重路径、输入、Seed、历史策略、Tile 和预热设置，逐轮跳过成功且文件完整的结果，重试失败或缺损的轮次。原 96 轮均完整时只剩 108 轮。预览不改目录，正式全量续跑后报告覆盖新旧配置。不会启动 TP 搭配 INT8 DiT、TP 与 SP 同时大于 1 等不支持的组合。
 
 ```bash
-nohup python -u wait8.py -- python bench3.py --from-run output/b3 --suite parallel --output output/b3p > wait3p.log 2>&1 &
-python report.py output/b3p
+python bench3.py --resume output/b3 --dry-run
+nohup python -u wait8.py -- python bench3.py --resume output/b3 > wait3_resume.log 2>&1 &
+python report.py output/b3
 ```
+
+原来明确选了单组或套件的目录，默认沿用该范围。旧全量目录仅想重试原 32 组时加 `--suite quant`，只跑新增组时加 `--suite parallel`。以 `--suite quant` 创建的完整 32 组目录可用 `--resume output/b3 --suite all` 扩展。仅测速用 `--speed-only`。需要单独目录时仍可用 `--from-run output/b3 --suite parallel --output output/b3p`，此时需手动指定原先的非默认历史策略、Tile 等设置。
 
 仅跑同卡数对照用 `--suite tp`（33–56），仅跑 INT8 DiT 扩卡用 `--suite sp-int8`（57–68），原量化矩阵用 `--suite quant`（1–32）。单组使用全局编号，如 `--case 38`。比较 33、35、37 看 SP 扩卡，比较 37、38 看八卡 SP 与 TP。两卡或四卡若显存不足，报告保留失败状态。
 
