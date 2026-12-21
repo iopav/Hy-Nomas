@@ -182,7 +182,10 @@ inference: {torch_compile: false}
     report.export(root)
     row, = report.read_csv(root / "report/results.csv")
     assert Path(row["speed_reused_from"]) == calls[0] and row["speed"] == "ok"
-    assert "旧结果来源" in (root / "report/index.html").read_text(encoding="utf-8")
+    page = (root / "report/index.html").read_text(encoding="utf-8")
+    assert "旧结果来源" in page and "复用来源文件夹" in page
+    assert row["reuse_sources"] == "old b2（speed）" and row["reuse_sources"] in page
+    assert row["reused_phases"] == "speed"
     dest = tmp_path / "resume"
     assert bench3.main(["--from-run", str(root), "--output", str(dest), "--case", "1",
                         "--reuse", str(root), "--speed-only"]) == 0

@@ -613,6 +613,26 @@ def rank_details(folder, row, world):
     return html
 
 
+def reuse_summary(row):
+    # Saved paths are <run>/<case>/<phase>, sometimes from a different OS.
+    sources = {}
+    for phase in PHASES:
+        path = row.get(phase + "_reused_from")
+        if path:
+            parts = path.replace("\\", "/").rstrip("/").split("/")
+            folder = "/".join(parts[:-2] if len(parts) >= 3 and parts[-1] == phase else parts)
+            sources.setdefault(folder, []).append(phase)
+    names = Counter(Path(folder).name for folder in sources)
+    labels = []
+    for folder, phases in sources.items():
+        name = Path(folder).name
+        label = folder if names[name] > 1 else name
+        if len(phases) < len(PHASES):
+            label += f"（{', '.join(phases)}）"
+        labels.append(label)
+    return " · ".join(labels)
+
+
 def case_detail(root, row, pairs):
     folder = root / row["case"]
     world = row["sp"] * row["tp"]
@@ -761,12 +781,13 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
     if "dit_precision" in rows[0]:
         for r in rows:
             r["reused_phases"] = ", ".join(p for p in PHASES if r.get(p+"_reused_from"))
+            r["reuse_sources"] = reuse_summary(r)
         page += table("Bench3 · 量化与并行实验", "精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
                       "用卡数为 SP × TP。TP 仅使用 BF16 权重。审计卡数来自实际 INT8 KV 记录，缺失值不代表零。",
                       rows, ids + [("sp","SP"), ("tp","TP"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
                                    ("past_frames","帧预算"), ("gamma","γ"), ("history_verified_ranks","策略确认卡数"),
                                    ("cpu_archive_gib_sum","CPU 归档合计 GiB"), ("stream","流式"),
-                                   ("dit_cpu","DiT 卸载"), ("reused_phases","复用轮次"), ("speed","测速"), ("generated_fps","FPS"),
+                                   ("dit_cpu","DiT 卸载"), ("reuse_sources","复用来源文件夹"), ("speed","测速"), ("generated_fps","FPS"),
                                    ("peak_allocated_gib","峰值 GiB"), ("kv_int8_verified_ranks","INT8 KV 确认卡数"),
                                    ("max_gpu_kv_storage_gib","单卡最大 KV 存储 GiB")])
     hint = "同尺寸按 FPS 降序。最高值仅作定位，比较前核对实际尺寸、输入和卡数。"

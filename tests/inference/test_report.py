@@ -17,6 +17,16 @@ def results(root, name="results.csv"):
     return list(report.read_csv(root / "report" / name))
 
 
+def test_reuse_summary():
+    row = {p + "_reused_from": f"/data/b2/case1/{p}" for p in report.PHASES}
+    assert report.reuse_summary(row) == "b2"
+    row["operators_reused_from"] = r"D:\output\b3_old\case1\operators"
+    assert report.reuse_summary(row) == "b2（speed, modules） · b3_old（operators）"
+    row["operators_reused_from"] = "/other/b2/case1/operators"
+    assert report.reuse_summary(row) == "/data/b2（speed, modules） · /other/b2（operators）"
+    assert report.reuse_summary({}) == ""
+
+
 def test_partial_run(tmp_path):
     a, b, c = list(bench2.matrix("all", 0))[:3]
     (tmp_path / "bench2.json").write_text('{"suite":"all"}')
