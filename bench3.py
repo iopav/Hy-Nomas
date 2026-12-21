@@ -5,7 +5,6 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import itertools
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -18,10 +17,9 @@ import bench2
 from bench2 import complete, save_tables, stream_metrics
 from benchmark_5090 import collect
 
-HISTORY = ("full", "recent", "uniform", "recent_mix_uniform", "temporal_context")
 SIGNATURE_KEYS = ("prompt_sha256", "seed", "steps", "frames", "playback_fps", "segment_latents", "chunk_latents")
 SAVED_KEYS = ("config", "seed", "tile", "overlap", "no_warmup", "overrides", "case",
-              "bf16", "int8", "history", "past_frames", "gamma", "suite")
+              "bf16", "int8", "history", "past_frames", "suite")
 
 @dataclass(frozen=True)
 class QuantCase(bench2.Case):
@@ -29,8 +27,8 @@ class QuantCase(bench2.Case):
 
     dit_precision: str = "bf16"
     kv_precision: str = "bf16"
-    history: str = "full"
-    past_frames: int | None = None
+    history: str = "recent"
+    past_frames: int | None = 18
     gamma: float | None = None
 
     @property
@@ -43,7 +41,7 @@ class QuantCase(bench2.Case):
 
     @classmethod
     def catalog(cls, tile=0):
-        """Stable numbering and legacy report lookup, including retired 2/4-GPU IDs."""
+        """Stable numbering and legacy report lookup, including retired dit-off and 2/4-GPU IDs."""
         cases = {}
         for (h, w), dit, stream, kv, weights in itertools.product(
                 [(720, 1280), (480, 832)], ["phase", "off"], [False, True],
@@ -69,7 +67,7 @@ class QuantCase(bench2.Case):
         if suite not in ("all", "quant", "tp", "sp-int8", "parallel"):
             raise ValueError("Unknown bench3 suite")
         return {c: tags for c, tags in cls.catalog(tile).items()
-                if (c.sp, c.tp) in ((8, 1), (1, 8))
+                if c.dit_cpu != "off" and (c.sp, c.tp) in ((8, 1), (1, 8))
                 and (suite == "all" or suite in tags or (suite == "parallel" and "quant" not in tags))}
 
     @staticmethod
@@ -96,18 +94,12 @@ class QuantCase(bench2.Case):
             print(f"{precision.upper()} DiT: {weight or '(not supplied for preview)'}")
 
     def options(self, args):
-        history = {"inference.sliding_window.enabled": self.history != "full"}
-        if self.history != "full":
-            history.update({
-                "inference.sliding_window.sampling": self.history,
-                "inference.sliding_window.past_frames": self.past_frames,
-                "inference.max_cache_segments": "null",
-                "training.prev_seg_last_frame_only": False,
-            })
-            if self.history == "temporal_context":
-                history["inference.sliding_window.gamma"] = self.gamma
         return {
-            **history,
+            "inference.sliding_window.enabled": True,
+            "inference.sliding_window.sampling": "recent",
+            "inference.sliding_window.past_frames": self.past_frames,
+            "inference.max_cache_segments": "null",
+            "training.prev_seg_last_frame_only": False,
             "dit_weight": getattr(args, self.dit_precision) or f"PREVIEW_{self.dit_precision}",
             "inference.dit_weight_quantization": "int8" if self.dit_precision == "int8" else "none",
             "inference.kv_cache_quantization": "int8" if self.kv_precision == "int8" else "none",
@@ -293,6 +285,8 @@ def copy_pass(root, path, source, record):
 def restore(args):
     root = args.resume
     saved = json.loads((root / "bench3.json").read_text(encoding="utf-8"))
+    if saved.get("history") != "recent":
+        raise ValueError(f"Bench3 requires recent history. Use --from-run {root} --output NEW_DIR instead of --resume.")
     # Legacy full runs did not record a suite. Let main select today's full matrix.
     for key in SAVED_KEYS:
         if key in saved:
@@ -306,9 +300,8 @@ def restore(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--history", choices=HISTORY, help="full (default), recent, or CPU archive sampling")
+    parser.add_argument("--history", choices=("recent",), default="recent", help="fixed recent window")
     parser.add_argument("--past-frames", type=int, help="history budget in latent frames (default 18 for windows)")
-    parser.add_argument("--gamma", type=float, help="temporal_context only, default 2.0")
     parser.add_argument("--bf16", help="BF16 DiT checkpoint, defaults to dit_weight from --from-run")
     parser.add_argument("--int8", help="W8 DiT safetensors or manifest directory")
     parser.add_argument("--case", type=int, help="one case number in the full matrix")
@@ -345,32 +338,20 @@ def main(argv=None):
         args.no_warmup = bool(args.no_warmup)
         args.config = args.config or "configs/experiment/inference_5090.yaml"
         args.seed = 42 if args.seed is None else args.seed
-        args.history = args.history or "full"
-        if args.history not in HISTORY:
-            parser.error("Invalid history mode")
-        if args.history == "full" and args.past_frames is not None:
-            parser.error("--past-frames requires a windowed --history mode")
-        if args.history != "full":
-            if args.past_frames is None:
-                args.past_frames = 18
-            if args.past_frames < 1:
-                parser.error("--past-frames must be positive")
-        if args.history == "temporal_context":
-            args.gamma = 2.0 if args.gamma is None else args.gamma
-            if not math.isfinite(args.gamma) or args.gamma <= 0:
-                parser.error("--gamma must be positive and finite")
-        elif args.gamma is not None:
-            parser.error("--gamma is only supported with temporal_context")
-        print(f"History: {args.history}, past_frames={args.past_frames}, gamma={args.gamma}")
+        if args.past_frames is None:
+            args.past_frames = 18
+        if args.past_frames < 1:
+            parser.error("--past-frames must be positive")
+        print(f"History: recent, past_frames={args.past_frames}")
         cases = QuantCase.matrix(args.suite, tile=args.tile)
         if args.case is not None:
             full = list(QuantCase.catalog(args.tile))
             if not 1 <= args.case <= len(full) or full[args.case - 1] not in cases:
                 valid = [i for i, c in enumerate(full, 1) if c in cases]
-                parser.error(f"Bench3 runs only SP8 or TP8. Valid --case IDs for {args.suite}: {valid}")
+                parser.error(f"Bench3 runs only SP8 or TP8 with phase or decode offload. Valid --case IDs for {args.suite}: {valid}")
             selected = full[args.case - 1]
             cases = {selected: cases[selected]}
-        cases = {replace(c, history=args.history, past_frames=args.past_frames, gamma=args.gamma): groups
+        cases = {replace(c, past_frames=args.past_frames): groups
                  for c, groups in cases.items()}
         QuantCase.prepare(args, cases)
         if args.overlap < 0 or args.overlap % 32 or any(

@@ -12,25 +12,31 @@ import report
 
 def test_matrix(tmp_path, capsys):
     cases = list(bench3.QuantCase.matrix())
-    assert len(cases) == len({c.label for c in cases}) == 44
+    assert len(cases) == len({c.label for c in cases}) == 28
     assert {(c.sp, c.tp) for c in cases} == {(8, 1), (1, 8)}
-    assert [c.height for c in cases[:32]] == [720] * 16 + [480] * 16
-    assert list(bench3.QuantCase.matrix("quant")) == cases[:32]
-    assert list(bench3.QuantCase.matrix("tp")) == cases[32:40]
-    assert list(bench3.QuantCase.matrix("sp-int8")) == cases[40:]
-    assert list(bench3.QuantCase.matrix("parallel")) == cases[32:]
+    assert [c.height for c in cases[:16]] == [720] * 8 + [480] * 8
+    assert list(bench3.QuantCase.matrix("quant")) == cases[:16]
+    assert list(bench3.QuantCase.matrix("tp")) == cases[16:24]
+    assert list(bench3.QuantCase.matrix("sp-int8")) == cases[24:]
+    assert list(bench3.QuantCase.matrix("parallel")) == cases[16:]
     for kv in ("bf16", "int8"):
-        assert {bench2.Case.label.fget(c) for c in cases[32:40] if c.kv_precision == kv} == {
+        assert {bench2.Case.label.fget(c) for c in cases[16:24] if c.kv_precision == kv} == {
             c.label for c in bench2.matrix("tp", 0) if c.sp * c.tp == 8}
-    assert all(c.tp == 1 and c.dit_precision == "int8" for c in cases[40:])
+    assert all(c.tp == 1 and c.dit_precision == "int8" for c in cases[24:])
     assert bench3.main(["--dry-run"]) == 0
-    assert "[132/132]" in capsys.readouterr().out
+    assert "[84/84]" in capsys.readouterr().out
     args = SimpleNamespace(bf16="base", int8="quant", config="cfg", overlap=64, seed=42, overrides=[])
     for case in cases:
         cmd = bench3.command(case, "speed", tmp_path, args)
         assert cmd[3:7] == ["--sp-size", str(case.sp), "--tp-size", str(case.tp)]
         opts = dict(x.split("=", 1) for x in cmd[7:])
         assert len(opts) == len(cmd[7:])
+        assert case.dit_cpu in ("phase", "decode")
+        assert opts["inference.sliding_window.enabled"] == "true"
+        assert opts["inference.sliding_window.sampling"] == "recent"
+        assert opts["inference.sliding_window.past_frames"] == "18"
+        assert opts["training.prev_seg_last_frame_only"] == "false"
+        assert opts["inference.max_cache_segments"] == "null"
         assert opts["dit_weight"] == ("quant" if case.dit_precision == "int8" else "base")
         assert opts["inference.dit_weight_quantization"] == ("int8" if case.dit_precision == "int8" else "none")
         assert opts["inference.kv_cache_quantization"] == ("int8" if case.kv_precision == "int8" else "none")
@@ -46,7 +52,7 @@ def test_matrix(tmp_path, capsys):
         ("bf16","bf16"), ("int8","bf16"), ("bf16","int8"), ("int8","int8")]
 
 
-@pytest.mark.parametrize("opts", [["--case", "69"], ["--case", "33"], ["--case", "36"], ["--suite", "tp", "--case", "1"], ["--bf16", "x", "--int8", "x"],
+@pytest.mark.parametrize("opts", [["--case", "9"], ["--case", "32"], ["--case", "69"], ["--case", "33"], ["--case", "36"], ["--suite", "tp", "--case", "1"], ["--bf16", "x", "--int8", "x"],
                                   ["--", "model.vae.cutlass_fp8=true"],
                                   ["--", "inference.kv_cache_quantization=none"]])
 def test_rejected(opts):
@@ -98,15 +104,15 @@ def test_resume_and_report(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", launch)
     assert bench3.main(["--speed-only", "--from-run", str(src), "--output", str(root)]) == 1
-    assert len(calls) == 44 and (root / "bench3.json").is_file()
+    assert len(calls) == 28 and (root / "bench3.json").is_file()
     report.export(root)
     out = root / "report"
     rows = list(report.read_csv(out / "results.csv"))
-    assert len(rows) == 44 and rows[4]["speed"] == "OOM"
-    assert rows[35]["kv_int8_verified_ranks"] == "8" and rows[39]["kv_int8_verified_ranks"] == "8"
+    assert len(rows) == 28 and rows[4]["speed"] == "OOM"
+    assert rows[19]["kv_int8_verified_ranks"] == "8" and rows[23]["kv_int8_verified_ranks"] == "8"
     assert rows[2]["kv_int8_verified_ranks"] == "8" and float(rows[2]["max_gpu_kv_storage_gib"]) == 1
     pairs = list(report.read_csv(out / "comparisons.csv"))
-    assert len(pairs) == 86
+    assert len(pairs) == 46
     assert any(p["baseline"] == "37" and p["target"] == "38" and p["status"] == "ok" for p in pairs)
     assert any(p["baseline"] == "59" and p["target"] == "62" and p["status"] == "ok" for p in pairs)
     pair = next(r for r in pairs if r["baseline"] == "1" and r["target"] == "2")
@@ -115,7 +121,7 @@ def test_resume_and_report(tmp_path, monkeypatch):
     page = (out / "index.html").read_text(encoding="utf-8")
     assert "权重 INT8 / KV BF16" in page and "KV 缓存 BF16 → INT8" in page
     assert bench3.main(["--resume", str(root), "--speed-only"]) == 0
-    assert len(calls) == 45 and calls[-1] == calls[4]
+    assert len(calls) == 29 and calls[-1] == calls[4]
     with pytest.raises(SystemExit):
         bench3.main(["--resume", str(root), "--history", "uniform", "--dry-run"])
 
@@ -149,13 +155,25 @@ inference: {torch_compile: false}
     for src, seed in ((old, "17"), (other, "19")):
         assert bench2.main([*args, "--output", str(src), "--seed", seed, "--",
                             "inference.prompt=demo.json", f"dit_weight={weight}"]) == 0
+    # Stock Bench2 uses full history. Only a matching custom recent run is reusable.
+    check = ["--from-run", str(old), "--case", "1", "--speed-only", "--reuse", str(old), "--dry-run"]
+    assert bench3.main(check) == 0
+    assert "reused: 0, pending: 1" in capsys.readouterr().out
+    for folder in calls:
+        file = folder / "command.json"
+        record = json.loads(file.read_bytes())
+        record["argv"].remove("inference.sliding_window.enabled=false")
+        record["argv"].extend(["inference.sliding_window.enabled=true", "inference.sliding_window.sampling=recent",
+                               "inference.sliding_window.past_frames=18", "inference.max_cache_segments=null",
+                               "training.prev_seg_last_frame_only=false"])
+        file.write_text(json.dumps(record))
     original = (calls[0] / "command.json").read_bytes()
     run = ["--from-run", str(old), "--case", "1", "--speed-only", "--output", str(root),
            "--reuse", str(other), "--reuse", str(old), "--reuse", str(old)]
     assert bench3.main([*run, "--dry-run"]) == 0 and not root.exists()
     preview = capsys.readouterr().out
     assert "command or environment mismatch" in preview and "reused: 1, pending: 0" in preview
-    for flags in (["--history", "uniform"], ["--no-warmup"], ["--", "inference.prompt=other.json"]):
+    for flags in (["--past-frames", "12"], ["--no-warmup"], ["--", "inference.prompt=other.json"]):
         assert bench3.main([*run, "--dry-run", *flags]) == 0
         assert "reused: 0, pending: 1" in capsys.readouterr().out
     assert bench3.main(run) == 0 and len(calls) == 2
@@ -221,19 +239,22 @@ def test_eight_gpu_ids_and_legacy_report(tmp_path, capsys):
     (tmp_path / old.label / "speed").mkdir(parents=True)
     report.export(tmp_path)
     rows = list(report.read_csv(tmp_path / "report/results.csv"))
-    assert len(rows) == 45 and rows[32]["id"] == "33" and rows[32]["sp"] == "2"
-    assert rows[33]["id"] == "37" and rows[-1]["id"] == "68"
+    assert len(rows) == 29 and rows[16]["id"] == "33" and rows[16]["sp"] == "2"
+    assert rows[17]["id"] == "37" and rows[-1]["id"] == "68"
 
 
 def test_legacy_suite_and_parallel_preview(tmp_path, capsys):
     cfg = tmp_path / "preset.yaml"
     cfg.write_text("name: test")
     (tmp_path / "bench3.json").write_text(json.dumps({"config": str(cfg)}))
+    with pytest.raises(SystemExit):
+        bench3.main(["--resume", str(tmp_path), "--dry-run"])
+    (tmp_path / "bench3.json").write_text(json.dumps({"config": str(cfg), "history": "recent"}))
     assert bench3.main(["--resume", str(tmp_path), "--dry-run"]) == 0
-    assert "[132/132]" in capsys.readouterr().out
-    assert len(report.load_run(tmp_path)[0]) == 32
+    assert "[84/84]" in capsys.readouterr().out
+    assert len(report.load_run(tmp_path)[0]) == 16
     assert bench3.main(["--resume", str(tmp_path), "--suite", "quant", "--dry-run"]) == 0
-    assert "[96/96]" in capsys.readouterr().out
+    assert "[48/48]" in capsys.readouterr().out
     assert bench3.main(["--suite", "parallel", "--dry-run"]) == 0
     assert "[36/36]" in capsys.readouterr().out
     assert bench3.main(["--suite", "tp", "--dry-run"]) == 0
@@ -274,48 +295,28 @@ def test_resume_legacy_full_grid(tmp_path, monkeypatch, capsys):
         generated_fps=12, peak_allocated_gib=25))
     assert bench3.main(["--suite", "quant", "--config", str(cfg), "--output", str(root),
                         "--bf16", str(tmp_path / "bf16"), "--int8", str(tmp_path / "int8"),
-                        "--seed", "17", "--history", "uniform", "--past-frames", "12"]) == 0
+                        "--seed", "17", "--history", "recent", "--past-frames", "12"]) == 0
     manifest = root / "bench3.json"
     saved = json.loads(manifest.read_text())
-    assert len(launches) == 96
-    assert bench3.main(["--resume", str(root)]) == 0 and len(launches) == 96
+    assert len(launches) == 48
+    assert bench3.main(["--resume", str(root)]) == 0 and len(launches) == 48
     saved.pop("suite")
     manifest.write_text(json.dumps(saved))
     capsys.readouterr()
     resume = ["--resume", str(root)]
     assert bench3.main([*resume, "--dry-run"]) == 0
     preview = capsys.readouterr().out
-    assert preview.count("SKIP completed") == 96 and "[36/36]" in preview
+    assert preview.count("SKIP completed") == 48 and "[36/36]" in preview
     assert json.loads(manifest.read_text()) == saved
     assert bench3.main(resume) == 0
-    assert len(set(launches)) == len(launches) == 132
-    assert len(report.load_run(root)[0]) == 44
-    assert bench3.main(resume) == 0 and len(launches) == 132
+    assert len(set(launches)) == len(launches) == 84
+    assert len(report.load_run(root)[0]) == 28
+    assert bench3.main(resume) == 0 and len(launches) == 84
 
 
-@pytest.mark.parametrize("policy", bench3.HISTORY)
-def test_history_policy(policy, monkeypatch):
-    def inspect(args, parser, root, jobs, devices, env):
-        assert len(jobs) == 132
-        for case, _, _, _, cmd in jobs:
-            opts = dict(item.split("=", 1) for item in cmd[7:])
-            assert len(opts) == len(cmd[7:])
-            assert opts["inference.sliding_window.enabled"] == str(policy != "full").lower()
-            if policy != "full":
-                assert opts["inference.sliding_window.sampling"] == policy
-                assert opts["inference.sliding_window.past_frames"] == "18"
-                assert opts["training.prev_seg_last_frame_only"] == "false"
-                assert opts["inference.max_cache_segments"] == "null"
-            assert ("inference.sliding_window.gamma" in opts) == (policy == "temporal_context")
-        return 0
-    monkeypatch.setattr(bench3, "run_jobs", inspect)
-    assert bench3.main(["--dry-run", "--history", policy]) == 0
-
-
-@pytest.mark.parametrize("flags", [["--past-frames", "1"], ["--history", "recent", "--past-frames", "0"],
-                                   ["--history", "uniform", "--gamma", "2"],
-                                   ["--history", "temporal_context", "--gamma", "nan"],
-                                   ["--", "inference.sliding_window.enabled=true"]])
+@pytest.mark.parametrize("flags", [["--past-frames", "0"], ["--history", "full"], ["--history", "uniform"],
+                                   ["--history", "temporal_context"], ["--history", "recent_mix_uniform"],
+                                   ["--", "inference.sliding_window.enabled=false"]])
 def test_bad_history(flags):
     with pytest.raises(SystemExit):
         bench3.main(["--dry-run", *flags])
@@ -331,11 +332,11 @@ def test_archive_report_and_resume(tmp_path, monkeypatch):
         calls.append(cmd)
         assert env["HY_KV_ARCHIVE_DEVICE"] == "cpu"
         assert "inference.sliding_window.past_frames=2" in cmd
-        assert "inference.sliding_window.gamma=1.5" in cmd
+        assert "inference.sliding_window.sampling=recent" in cmd
         path = Path(next(x.split("=", 1)[1] for x in cmd if x.startswith("inference.save_path=")))
         for i in range(8):
             (path / f"a.kv.rank{i}.json").write_text(json.dumps(dict(
-                history_sampling="temporal_context", history_frame_ids=[0, 29],
+                history_sampling="recent", history_frame_ids=[0, 29],
                 history_total_frames=30, cpu_archive_bytes=2**28, gpu_kv_storage_bytes=2**27)))
         for name in ("chunks.csv", "segments.csv", "a.performance.json"):
             (path / name).write_text("test")
@@ -344,8 +345,20 @@ def test_archive_report_and_resume(tmp_path, monkeypatch):
         seed=42, prompt_sha256="abc", steps=8, frames=120, playback_fps=24, segment_latents="[30]",
         chunk_latents="[30]", actual_hw="704x1280", seconds=10, generated_fps=12, peak_allocated_gib=25))
     assert bench3.main(["--case", "6", "--int8", str(weight), "--config", str(cfg), "--output", str(root),
-                        "--speed-only", "--history", "temporal_context", "--past-frames", "2", "--gamma", "1.5"]) == 0
+                        "--speed-only", "--history", "recent", "--past-frames", "2"]) == 0
     assert bench3.main(["--resume", str(root), "--speed-only"]) == 0 and len(calls) == 1
+    report.export(root)
+    row, = report.read_csv(root / "report/results.csv")
+    assert row["history"] == "recent" and row["history_verified_ranks"] == "8"
+    # Historical archive reports remain readable but cannot be resumed as recent.
+    manifest = root / "bench3.json"
+    saved = json.loads(manifest.read_bytes())
+    saved.update(history="temporal_context", gamma=1.5)
+    manifest.write_text(json.dumps(saved))
+    with pytest.raises(SystemExit):
+        bench3.main(["--resume", str(root), "--dry-run"])
+    for audit in root.glob("*/speed/*.kv.rank*.json"):
+        audit.write_text(audit.read_text().replace("recent", "temporal_context"))
     report.export(root)
     row, = report.read_csv(root / "report/results.csv")
     assert row["history"] == "temporal_context" and row["history_verified_ranks"] == "8"
