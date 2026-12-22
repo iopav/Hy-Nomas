@@ -62,7 +62,9 @@ def quantize_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class Int8StoredBF16Linear(nn.Module):
-    """Only stores INT8 weight and FP32 scales; materializes BF16 per call."""
+    """Keep the checkpoint unchanged across BF16 and grouped INT8 compute."""
+
+    use_w8a8 = False
 
     def __init__(self, original: nn.Linear):
         super().__init__()
@@ -91,7 +93,27 @@ class Int8StoredBF16Linear(nn.Module):
                 x = x.to(torch.bfloat16)
             else:
                 raise TypeError(f"INT8 stored BF16 Linear requires BF16 input, got {x.dtype}")
+        if self.use_w8a8:
+            from .int8_group_gemm import group128_linear
+            return group128_linear(x, self.weight_q, self.weight_scale, self.bias)
         return F.linear(x, self.dequant_weight(), self.bias)
+
+
+def configure_w8a8(model, scope, *, compiled=False):
+    """Select existing W8 layers without changing buffers or state_dict keys."""
+    if scope not in ("none", "img_mlp", "all_linear"):
+        raise ValueError("inference.dit_w8a8 must be none, img_mlp or all_linear")
+    if compiled and scope != "none":
+        raise ValueError("dit_w8a8 requires inference.torch_compile=false")
+    layers = {name: layer for name, layer in model.named_modules()
+              if isinstance(layer, Int8StoredBF16Linear)}
+    selected = {name for name in layers if scope == "all_linear" or
+                (scope == "img_mlp" and name.endswith(("img_mlp.fc1", "img_mlp.fc2")))}
+    if scope != "none" and not selected:
+        raise ValueError(f"dit_w8a8={scope} matched no INT8 DiT layers")
+    for name, layer in layers.items():
+        layer.use_w8a8 = name in selected
+    return len(selected)
 
 
 def linear_weight(module: nn.Module) -> torch.Tensor:

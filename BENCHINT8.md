@@ -1,0 +1,54 @@
+# Hy-Nomas Group 128 W8A8
+
+## 开关
+
+现有 INT8 DiT checkpoint 保持不变。普通推理在原命令追加以下 Hydra 参数即可，切换模式后重新启动进程。未开启时走原有实现，无需加载新的 Triton 模块。
+
+```bash
+inference.dit_weight_quantization=int8 inference.torch_compile=false inference.dit_w8a8=img_mlp
+```
+
+| inference.dit_w8a8 | 计算范围 |
+|---|---|
+| none | 默认。已有 INT8 Linear 反量化后做 BF16 乘法 |
+| img_mlp | 仅已有 INT8 的 img_mlp.fc1 和 img_mlp.fc2 |
+| all_linear | 所有 Int8StoredBF16Linear。其他层、Attention 内积和 KV 存储不变 |
+
+使用主推理 pipeline、TP=1、CUDA 和 Triton。编译版 pre/post 会绕过 Linear，启用 W8A8 时会拒绝该组合。日志中的 DiT W8A8 行给出选中的层数。模型已加载时可在两次推理间调用 configure_w8a8(transformer, "none") 关闭。开关不写入 state_dict，不会修改 checkpoint。
+
+## 实验
+
+先在目标 GPU 上执行单层数值测试。集群实验沿用 bench3 的 Linux 启动脚本、SP8、TP1、预热、recent 历史窗口和采集逻辑。需要将已有实验目录和权重路径换为集群上的实际路径。
+
+```bash
+python -m pytest -q tests/inference/test_int8_group_gemm.py
+python benchint8.py --suite quick --dry-run
+python benchint8.py --from-run /path/to/bench3 --int8 /path/to/dit_int8.safetensors --suite quick --speed-only --output output/int8_quick
+python benchint8.py --resume output/int8_quick --suite all --profile
+```
+
+--from-run 提取 bench3 的输入与 seed，不复制旧计时。没有旧实验时可以直接指定预设、权重与输入。默认预设与 bench3 相同，若集群没有本地 inference_5090.yaml，可显式使用以下命令。
+
+```bash
+python benchint8.py --config configs/experiment/inference.yaml --int8 /path/to/dit_int8.safetensors --suite quick --speed-only -- model.vae.checkpoint=/path/to/pixelumm.safetensors model.text_encoder.model_name=/path/to/qwen inference.prompt=/path/to/prompt.json
+```
+
+quick 是 480×832、phase offload、整段解码、INT8 KV，按 none、img_mlp、all_linear 顺序运行。all 有 36 个 case，包含 480×832 和 720×1280、两种 KV 存储、phase 整段与流式解码、decode 整段解码。mlp 和 linear 分别只与基线对比一种 W8A8 范围。--case 使用完整列表从 1 开始的编号。默认每个 case 跑 speed、modules、operators 三次，--speed-only 仅测速度。恢复只测速时再次传 --speed-only。
+
+可选卸载实验沿用原 phase 组的两种分辨率、流式开关、两种 KV 精度和三种计算范围。--suite dit-off 仅关闭 DiT 卸载（37–60），--suite all-off 关闭文本、DiT 和 VAE 卸载（61–84）。--suite offload 包含 24 组 phase 和上述 48 组。向已有目录补测可用 `python benchint8.py --resume output/int8_quick --suite offload --speed-only`，断点续跑时重复该命令。comparison.csv 仍在相同卸载配置内比较计算范围，跨卸载配置的比较查看 summary.csv。
+
+summary.csv 和 fps.csv 记录原始指标。comparison.csv 只配对成功的 speed 结果，speedup 为同组基线秒数除以实验秒数，peak_delta_gib 为实验峰值减基线峰值。只运行单个 case 且没有对应基线时不产生对比行。核对 run.log 的层数、算子 trace 的 _quantize128 和 _gemm128，并检查同 seed 视频质量。速度对照不能代替生成质量评估。
+
+## 实现和撤销
+
+- configs/config.yaml 定义开关，hymm/pipeline/base.py 校验并选择层。
+- hymm/models/dit/modules/int8_stored_bf16_linear.py 保留原路径并分派计算。
+- hymm/models/dit/modules/int8_group_gemm.py 参考 [vLLM v0.15.1 分块算法](https://docs.vllm.ai/en/v0.15.1/api/vllm/model_executor/layers/quantization/utils/int8_utils/) 独立实现。每 token 每 128 个输入特征动态量化一次，权重每输出通道每 128 个输入特征一个 scale。INT32 局部点积按组缩放后 FP32 累加，加偏置后写 BF16。分组和输出 tile 独立，尾组掩码补零。
+- bench3.py 提供共用调度入口，benchint8.py 定义矩阵和配对表。tests/inference/test_benchint8.py 与 test_int8_group_gemm.py 覆盖调度及计算。
+
+本地源码回退补丁保存在 Git 忽略的 outputs 目录。运行以下命令前先保留后续自定义修改。检查失败时不要强行应用。反向应用会移除本次新增的文件和修改，保留其他工作区文件与实验结果。
+
+```bash
+git apply -R --check outputs/hynomas-w8a8.patch
+git apply -R outputs/hynomas-w8a8.patch
+```

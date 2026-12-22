@@ -353,6 +353,7 @@ inference:
   output_chunk_frames: null
   lora_adapter: null
   dit_weight_quantization: none  # int8 requires a validated W8 checkpoint
+  dit_w8a8: none  # none | img_mlp | all_linear (INT8 checkpoint, group 128, eager only)
   kv_cache_quantization: none   # none | int8 | qvg; compressed storage uses BF16 attention
   qvg_kv_cache:
     preset: upstream_default   # quant-videogen==0.1.0 real Triton PRQ codec

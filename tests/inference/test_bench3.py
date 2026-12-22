@@ -81,7 +81,7 @@ def test_rejected(opts):
         bench3.main(["--dry-run", *opts])
 
 
-def test_resume_and_report(tmp_path, monkeypatch):
+def test_resume_and_report(tmp_path, monkeypatch, capsys):
     root, cfg = tmp_path / "b3", tmp_path / "config.yaml"
     cfg.write_text("name: test")
     base = tmp_path / "distilled" / "base.safetensors"
@@ -124,16 +124,22 @@ def test_resume_and_report(tmp_path, monkeypatch):
                     dict(int8_kv=True, kv_storage_format="int8", gpu_kv_storage_bytes=2**30)))
 
     monkeypatch.setattr(subprocess, "run", launch)
+    preview = ["--from-run", str(src), "--dry-run"]
+    assert bench3.main(preview) == 0
+    assert "[132/132]" in capsys.readouterr().out
+    assert bench3.main(preview + ["--suite", "all"]) == 0
+    assert "[84/84]" in capsys.readouterr().out
     assert bench3.main(["--speed-only", "--from-run", str(src), "--output", str(root)]) == 1
-    assert len(calls) == 28 and (root / "bench3.json").is_file()
+    assert len(set(calls)) == len(calls) == 44
+    assert json.loads((root / "bench3.json").read_text())["suite"] == "full"
     report.export(root)
     out = root / "report"
     rows = list(report.read_csv(out / "results.csv"))
-    assert len(rows) == 28 and rows[4]["speed"] == "OOM"
+    assert len(rows) == 44 and rows[4]["speed"] == "OOM"
     assert rows[19]["kv_int8_verified_ranks"] == "8" and rows[23]["kv_int8_verified_ranks"] == "8"
     assert rows[2]["kv_int8_verified_ranks"] == "8" and float(rows[2]["max_gpu_kv_storage_gib"]) == 1
     pairs = list(report.read_csv(out / "comparisons.csv"))
-    assert len(pairs) == 46
+    assert len(pairs) == 86
     assert any(p["baseline"] == "37" and p["target"] == "38" and p["status"] == "ok" for p in pairs)
     assert any(p["baseline"] == "59" and p["target"] == "62" and p["status"] == "ok" for p in pairs)
     pair = next(r for r in pairs if r["baseline"] == "1" and r["target"] == "2")
@@ -142,7 +148,7 @@ def test_resume_and_report(tmp_path, monkeypatch):
     page = (out / "index.html").read_text(encoding="utf-8")
     assert "权重 INT8 / KV BF16" in page and "KV 缓存 BF16 → INT8" in page
     assert bench3.main(["--resume", str(root), "--speed-only"]) == 0
-    assert len(calls) == 29 and calls[-1] == calls[4]
+    assert len(calls) == 45 and calls[-1] == calls[4]
     with pytest.raises(SystemExit):
         bench3.main(["--resume", str(root), "--history", "uniform", "--dry-run"])
 

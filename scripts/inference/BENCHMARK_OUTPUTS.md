@@ -23,7 +23,11 @@ python report.py output/grid_20261221_120000
 
 ## Bench3 量化实验速查
 
-Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM。统一启用 recent 滑动窗口，默认历史预算为 18 个 latent 帧。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。默认 all 仍开文本与 VAE 卸载，共 28 组，每组跑 speed、modules、operators，合计 84 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。
+Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM。统一启用 recent 滑动窗口，默认历史预算为 18 个 latent 帧。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。不同组各自加载对应的权重，不在实验时转换 BF16 权重。
+
+用 `--from-run` 新建 Bench3 实验时，省略 `--suite` 默认跑 full，共 44 组。原 28 组之后追加仅关闭 DiT 卸载和关闭全部模型卸载各 8 组。每组跑 speed、modules、operators，合计 132 轮。仅测速加 `--speed-only`，共 44 轮。显式指定 `--suite all` 或不带 `--from-run` 直接新建时仍为原 28 组、84 轮。单组用 `--case`。这里的 full 只表示实验范围，历史仍为 recent。
+
+普通 `--resume` 保留目录原有范围。将旧 recent 目录扩展到 44 组可用 `python bench3.py --resume output/b3 --suite full`，之后直接续跑即可。Bench3 全量不包含独立脚本 benchint8.py 的 W8A8 计算实验。
 
 可选的 INT8 DiT 卸载对照固定 SP8、TP1，覆盖两种分辨率、两种 KV 精度和流式开关。三行编号一一对应，补跑时加对应的 --suite，指定单组也需带上套件名。
 
@@ -90,7 +94,7 @@ python report.py output/b3
 
 报告位于 `output/b3/report/`。打开 `index.html` 看量化总表、单组详情和各卡 Top 10。`results.csv` 的 `dit_precision`、`kv_precision` 表示请求的存储精度，`kv_int8_verified_ranks` 来自 speed 的逐卡 KV 审计，`max_gpu_kv_storage_gib` 是各卡 KV 存储快照的最大值。BF16 通常没有单独的 KV 审计文件，空值不能当零。单组详情中 DiT 存储包含 CPU 与 GPU 上的权重和缓冲区，不等于峰值显存。
 
-`comparisons.csv` 比较权重、KV、Streaming、DiT 卸载、八卡 SP 与 TP。完整 28 组对应 46 对。若基准 OOM 而目标成功，报告保留双方状态并留空加速比。速度用 `generated_fps`，显存差用 `delta_gib`，负值表示目标组节省显存。
+`comparisons.csv` 比较权重、KV、Streaming、卸载、八卡 SP 与 TP。原 28 组对应 46 对，完整 44 组对应 86 对。若基准 OOM 而目标成功，报告保留双方状态并留空加速比。速度用 `generated_fps`，显存差用 `delta_gib`，负值表示目标组节省显存。
 
 ### Bench3 跨目录去重
 

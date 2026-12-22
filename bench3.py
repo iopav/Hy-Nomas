@@ -38,7 +38,7 @@ class QuantCase(bench2.Case):
     """Test DiT and KV storage independently, using BF16 compute and PixelUMM."""
 
     benchmark = "bench3"
-    suites = ("all", "quant", "tp", "sp-int8", "parallel") + OFFLOAD_SUITES
+    suites = ("all", "full", "quant", "tp", "sp-int8", "parallel") + OFFLOAD_SUITES
 
     dit_precision: str = "bf16"
     kv_precision: str = "bf16"
@@ -83,6 +83,8 @@ class QuantCase(bench2.Case):
 
     @classmethod
     def matrix(cls, suite="all", tile=0):
+        if suite == "full":
+            return cls.matrix("all", tile) | cls.matrix("dit-off", tile) | cls.matrix("all-off", tile)
         if suite in OFFLOAD_SUITES:
             return offload_matrix(cls.catalog(tile), suite)
         if suite not in cls.suites:
@@ -309,7 +311,7 @@ def restore(args):
     if saved.get("history") != "recent":
         raise ValueError(f"Bench3 requires recent history. Use --from-run {root} --output NEW_DIR instead of --resume.")
     # Legacy full runs did not record a suite. Let main select today's full matrix.
-    new_scope = args.suite in OFFLOAD_SUITES and args.suite != saved.get("suite")
+    new_scope = (args.suite in OFFLOAD_SUITES and args.suite != saved.get("suite")) or args.suite == "full"
     for key in SAVED_KEYS:
         if new_scope and key == "case":
             continue
@@ -333,7 +335,8 @@ def main(argv=None, *, case_type=QuantCase):
                         help="all keeps the original grid. INT8 opt-ins: dit-off (DiT only), "
                              "all-off (text, DiT, VAE), offload (phase plus both off modes)")
     parser.add_argument("--config")
-    parser.add_argument("--from-run", type=Path, help="previous grid directory or command.json")
+    parser.add_argument("--from-run", type=Path, help="previous grid directory or command.json"
+                        + (" (defaults to full: 44 cases including INT8 offload tests)" if case_type is QuantCase else ""))
     if case_type is QuantCase:
         parser.add_argument("--reuse", action="append", type=Path, default=[], metavar="DIR",
                             help="reuse complete matching passes from a bench2/bench3 run (repeatable)")
@@ -361,6 +364,8 @@ def main(argv=None, *, case_type=QuantCase):
             restore(args)
         elif args.from_run:
             reuse_inputs(args)
+            if case_type is QuantCase and args.suite is None:
+                args.suite = "full"
 
         args.tile = args.tile or 0
         args.suite = args.suite or "all"
@@ -471,11 +476,14 @@ def run_jobs(args, parser, root, jobs, devices, env):
     if not args.dry_run and not manifest.exists():
         saved = {k: vars(args)[k] for k in SAVED_KEYS}
         manifest.write_text(json.dumps(saved, indent=2), encoding="utf-8")
-    elif not args.dry_run and args.suite == "all" and args.case is None:
+    elif not args.dry_run and args.suite in ("all", "full") and args.case is None:
         # Publish the expanded scope for report.py only after validating existing jobs.
         saved = json.loads(manifest.read_text(encoding="utf-8"))
-        if saved.get("suite") != "all":
-            saved["suite"] = "all"
+        expand_full = args.suite == "full" and (saved.get("suite") != "full" or saved.get("case") is not None)
+        expand_all = args.suite == "all" and saved.get("suite") not in ("all", "full")
+        if expand_full or expand_all:
+            saved["suite"] = args.suite
+            saved["case"] = None
             temp = manifest.with_suffix(".json.tmp")
             temp.write_text(json.dumps(saved, indent=2), encoding="utf-8")
             temp.replace(manifest)

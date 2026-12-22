@@ -82,7 +82,7 @@ class BasePipeline(nn.Module):
         target_dtype = self.target_dtype
 
         from hymm.models.dit.modules.int8_stored_bf16_linear import (
-            load_w8_bf16_transformer, resolve_w8_bf16_checkpoint,
+            configure_w8a8, load_w8_bf16_transformer, resolve_w8_bf16_checkpoint,
         )
 
         from hymm.distributed.parallel_states import nccl_info
@@ -98,6 +98,9 @@ class BasePipeline(nn.Module):
         dit_offload = bool(getattr(args.parallelism, "dit_cpu_offload", False))
         dit_device = torch.device("cpu") if dit_offload else device
         quantized = resolve_w8_bf16_checkpoint(args.inference, dit_model_path)
+        w8a8 = getattr(args.inference, "dit_w8a8", "none")
+        if w8a8 != "none" and not quantized:
+            raise ValueError("dit_w8a8 requires inference.dit_weight_quantization=int8")
         lora_adapter = getattr(args.inference, "lora_adapter", None)
         if quantized:
             if lora_adapter:
@@ -153,6 +156,9 @@ class BasePipeline(nn.Module):
         self.transformer.sparse_optim = optim
         self.transformer.sparse_optim_counts = Counter()
         compile_cache = bool(getattr(args.inference, "torch_compile", False))
+        if w8a8 != "none":
+            count = configure_w8a8(self.transformer, w8a8, compiled=compile_cache)
+            logger.info(f"DiT W8A8 group=128 scope={w8a8} layers={count}")
         for block in getattr(self.transformer, "double_blocks", []):
             block.compile_cache_prepost = compile_cache
 
