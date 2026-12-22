@@ -23,7 +23,23 @@ python report.py output/grid_20261221_120000
 
 ## Bench3 量化实验速查
 
-Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM、文本与 VAE 卸载。统一启用 recent 滑动窗口，默认历史预算为 18 个 latent 帧。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。默认共 28 组，每组跑 speed、modules、operators，合计 84 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。量化组固定 SP8、TP1，原编号 9–16、25–32 的 DiT off 组不再调度。
+Bench3 固定 Dense SegAR、Flex、BF16 PixelUMM。统一启用 recent 滑动窗口，默认历史预算为 18 个 latent 帧。DiT 和 KV 的 INT8 均指存储精度，线性层与注意力使用 BF16 计算。默认 all 仍开文本与 VAE 卸载，共 28 组，每组跑 speed、modules、operators，合计 84 轮。不同组各自加载对应的权重，不在实验时转换 BF16 权重。
+
+可选的 INT8 DiT 卸载对照固定 SP8、TP1，覆盖两种分辨率、两种 KV 精度和流式开关。三行编号一一对应，补跑时加对应的 --suite，指定单组也需带上套件名。
+
+| --suite | 文本 / DiT / VAE 卸载 | Case 编号 |
+|---|---|---|
+| offload 中的原基线 | 开 / phase / 开 | 2、4、6、8、18、20、22、24 |
+| dit-off | 开 / 关 / 开 | 10、12、14、16、26、28、30、32 |
+| all-off | 关 / 关 / 关 | 69–76 |
+
+`--suite offload` 包含上表全部 24 组。旧 recent 目录补跑时，完整成功的轮次跳过，失败或缺失的轮次重试。中断后重复相同命令，保留 --suite。只测速可加 --speed-only。全关指关闭三个模型的卸载，不改变 KV 历史策略。建议先比较相同配置的 FPS、单卡峰值和失败记录，再判断能否常驻。
+
+```bash
+python bench3.py --resume output/b3 --suite all-off --case 70 --speed-only
+nohup python -u wait8.py -- python bench3.py --resume output/b3 --suite offload > wait3off.log 2>&1 &
+python report.py output/b3
+```
 
 | 720p | 480p | DiT 卸载 | 分段解码 |
 |---|---|---|---|

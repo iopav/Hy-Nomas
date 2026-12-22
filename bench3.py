@@ -20,10 +20,25 @@ from benchmark_5090 import collect
 SIGNATURE_KEYS = ("prompt_sha256", "seed", "steps", "frames", "playback_fps", "segment_latents", "chunk_latents")
 SAVED_KEYS = ("config", "seed", "tile", "overlap", "no_warmup", "overrides", "case",
               "bf16", "int8", "history", "past_frames", "suite")
+OFFLOAD_SUITES = ("dit-off", "all-off", "offload")
+
+
+def offload_matrix(catalog, suite):
+    selected = {}
+    for c in catalog:
+        if c.dit_precision != "int8" or c.dit_cpu == "decode":
+            continue
+        mode = "phase" if c.dit_cpu == "phase" else ("dit-off" if c.text_cpu else "all-off")
+        if suite in ("offload", mode):
+            selected[c] = [mode]
+    return selected
 
 @dataclass(frozen=True)
 class QuantCase(bench2.Case):
     """Test DiT and KV storage independently, using BF16 compute and PixelUMM."""
+
+    benchmark = "bench3"
+    suites = ("all", "quant", "tp", "sp-int8", "parallel") + OFFLOAD_SUITES
 
     dit_precision: str = "bf16"
     kv_precision: str = "bf16"
@@ -60,11 +75,17 @@ class QuantCase(bench2.Case):
                 for n in (2, 4, 8):
                     cases[cls(h, w, tile, sp=n, dit_cpu="decode", dit_precision="int8",
                               kv_precision=kv)] = ["sp-int8"]
+        # Reuse original W8 DiT-off IDs and append 69..76 without renumbering.
+        for c in list(cases):
+            if c.dit_precision == "int8" and c.dit_cpu == "off":
+                cases[replace(c, text_cpu=False, vae_cpu=False)] = ["all-off"]
         return cases
 
     @classmethod
     def matrix(cls, suite="all", tile=0):
-        if suite not in ("all", "quant", "tp", "sp-int8", "parallel"):
+        if suite in OFFLOAD_SUITES:
+            return offload_matrix(cls.catalog(tile), suite)
+        if suite not in cls.suites:
             raise ValueError("Unknown bench3 suite")
         return {c: tags for c, tags in cls.catalog(tile).items()
                 if c.dit_cpu != "off" and (c.sp, c.tp) in ((8, 1), (1, 8))
@@ -284,11 +305,14 @@ def copy_pass(root, path, source, record):
 
 def restore(args):
     root = args.resume
-    saved = json.loads((root / "bench3.json").read_text(encoding="utf-8"))
+    saved = json.loads((root / f"{args.benchmark}.json").read_text(encoding="utf-8"))
     if saved.get("history") != "recent":
         raise ValueError(f"Bench3 requires recent history. Use --from-run {root} --output NEW_DIR instead of --resume.")
     # Legacy full runs did not record a suite. Let main select today's full matrix.
+    new_scope = args.suite in OFFLOAD_SUITES and args.suite != saved.get("suite")
     for key in SAVED_KEYS:
+        if new_scope and key == "case":
+            continue
         if key in saved:
             if key not in ("suite", "case") and getattr(args, key) not in (None, [], saved[key]):
                 raise ValueError(f"Cannot change {key} during resume")
@@ -298,19 +322,23 @@ def restore(args):
         raise ValueError("Preset changed since this run. Restore it or start a new output directory.")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, case_type=QuantCase):
+    parser = argparse.ArgumentParser(description=__doc__ if case_type is QuantCase else case_type.__doc__)
     parser.add_argument("--history", choices=("recent",), default="recent", help="fixed recent window")
     parser.add_argument("--past-frames", type=int, help="history budget in latent frames (default 18 for windows)")
     parser.add_argument("--bf16", help="BF16 DiT checkpoint, defaults to dit_weight from --from-run")
     parser.add_argument("--int8", help="W8 DiT safetensors or manifest directory")
     parser.add_argument("--case", type=int, help="one case number in the full matrix")
-    parser.add_argument("--suite", choices=("all", "quant", "tp", "sp-int8", "parallel"),
-                        help="all (default), original quant, BF16 SP/TP, W8 SP, or both parallel suites")
+    parser.add_argument("--suite", choices=case_type.suites,
+                        help="all keeps the original grid. INT8 opt-ins: dit-off (DiT only), "
+                             "all-off (text, DiT, VAE), offload (phase plus both off modes)")
     parser.add_argument("--config")
     parser.add_argument("--from-run", type=Path, help="previous grid directory or command.json")
-    parser.add_argument("--reuse", action="append", type=Path, default=[], metavar="DIR",
-                        help="reuse complete matching passes from a bench2/bench3 run (repeatable)")
+    if case_type is QuantCase:
+        parser.add_argument("--reuse", action="append", type=Path, default=[], metavar="DIR",
+                            help="reuse complete matching passes from a bench2/bench3 run (repeatable)")
+    else:
+        parser.set_defaults(reuse=[])
     dest = parser.add_mutually_exclusive_group()
     dest.add_argument("--output", type=Path)
     dest.add_argument("--resume", type=Path, help="fill new cases and retry failed or incomplete passes in place")
@@ -324,6 +352,8 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
+    args.benchmark = case_type.benchmark
+    args.save_comparisons = getattr(case_type, "save_comparisons", None)
     try:
         if args.resume:
             if args.from_run or args.overrides:
@@ -343,22 +373,22 @@ def main(argv=None):
         if args.past_frames < 1:
             parser.error("--past-frames must be positive")
         print(f"History: recent, past_frames={args.past_frames}")
-        cases = QuantCase.matrix(args.suite, tile=args.tile)
+        cases = case_type.matrix(args.suite, tile=args.tile)
         if args.case is not None:
-            full = list(QuantCase.catalog(args.tile))
+            full = list(case_type.catalog(args.tile))
             if not 1 <= args.case <= len(full) or full[args.case - 1] not in cases:
                 valid = [i for i, c in enumerate(full, 1) if c in cases]
-                parser.error(f"Bench3 runs only SP8 or TP8 with phase or decode offload. Valid --case IDs for {args.suite}: {valid}")
+                parser.error(f"Valid --case IDs for {args.suite}: {valid}")
             selected = full[args.case - 1]
             cases = {selected: cases[selected]}
         cases = {replace(c, past_frames=args.past_frames): groups
                  for c, groups in cases.items()}
-        QuantCase.prepare(args, cases)
+        case_type.prepare(args, cases)
         if args.overlap < 0 or args.overlap % 32 or any(
                 c.tile % 32 or (c.tile and c.tile <= args.overlap) for c in cases):
             parser.error("tile and overlap must be nonnegative multiples of 32, tile=0 or tile>overlap")
         phases = ["speed"] if args.speed_only else ["speed", "modules", "operators"]
-        root = args.resume or args.output or Path("output") / datetime.now().strftime("bench3_%Y%m%d_%H%M%S")
+        root = args.resume or args.output or Path("output") / datetime.now().strftime(f"{args.benchmark}_%Y%m%d_%H%M%S")
         args.reuse_index = reuse_index(args.reuse, root, args.config)
         jobs = []
         for case, groups in cases.items():
@@ -398,7 +428,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
         with (root / "summary.csv").open(encoding="utf-8-sig", newline="") as stream:
             for old in csv.DictReader(stream):
                 results[old["case"], old["phase"]] = old
-    if args.reuse:
+    if args.reuse or args.suite in OFFLOAD_SUITES:
         # A restricted --suite can have no local successes but still share a run with other cases.
         for old in results.values():
             if old.get("status") != "ok" or not all(old.get(k) for k in SIGNATURE_KEYS):
@@ -437,7 +467,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
                 print(f"SKIP completed {path}", flush=True)
                 continue
         pending.append((case, groups, phase, path, cmd, settings))
-    manifest = root / "bench3.json"
+    manifest = root / f"{args.benchmark}.json"
     if not args.dry_run and not manifest.exists():
         saved = {k: vars(args)[k] for k in SAVED_KEYS}
         manifest.write_text(json.dumps(saved, indent=2), encoding="utf-8")
@@ -509,6 +539,8 @@ def run_jobs(args, parser, root, jobs, devices, env):
         save_tables(root, results)
     if results and not args.dry_run:
         save_tables(root, results)
+        if args.save_comparisons:
+            args.save_comparisons(root, results)
         print(root / "summary.csv")
     return int(not args.dry_run and any(results[c.label, p]["status"] == "failed" for c, _, p, _, _ in jobs))
 

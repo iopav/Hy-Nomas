@@ -309,6 +309,9 @@ def comparison_bases(c):
         return []
     candidates = []
     if isinstance(c, QuantCase):
+        if c.dit_cpu == "off" and not c.text_cpu and not c.vae_cpu:
+            candidates.append(("同时关闭文本与 VAE 卸载", replace(c, text_cpu=True, vae_cpu=True)))
+            candidates.append(("DiT phase → 三项卸载全关", replace(c, dit_cpu="phase", text_cpu=True, vae_cpu=True)))
         if c.dit_cpu == "decode":
             if c.sp > 2:
                 candidates.append((f"SP{c.sp//2} → SP{c.sp}", replace(c, sp=c.sp//2)))
@@ -787,7 +790,8 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
                       rows, ids + [("sp","SP"), ("tp","TP"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
                                    ("past_frames","帧预算"), ("gamma","γ"), ("history_verified_ranks","策略确认卡数"),
                                    ("cpu_archive_gib_sum","CPU 归档合计 GiB"), ("stream","流式"),
-                                   ("dit_cpu","DiT 卸载"), ("reuse_sources","复用来源文件夹"), ("speed","测速"), ("generated_fps","FPS"),
+                                   ("text_cpu","文本卸载"), ("dit_cpu","DiT 卸载"), ("vae_cpu","VAE 卸载"),
+                                   ("reuse_sources","复用来源文件夹"), ("speed","测速"), ("generated_fps","FPS"),
                                    ("peak_allocated_gib","峰值 GiB"), ("kv_int8_verified_ranks","INT8 KV 确认卡数"),
                                    ("max_gpu_kv_storage_gib","单卡最大 KV 存储 GiB")])
     hint = "同尺寸按 FPS 降序。最高值仅作定位，比较前核对实际尺寸、输入和卡数。"

@@ -10,6 +10,27 @@ import bench3
 import report
 
 
+def test_optional_offload(tmp_path):
+    cls = bench3.QuantCase
+    ids = {c: i for i, c in enumerate(cls.catalog(), 1)}
+    assert [ids[c] for c in cls.matrix("dit-off")] == [10, 12, 14, 16, 26, 28, 30, 32]
+    assert [ids[c] for c in cls.matrix("all-off")] == list(range(69, 77))
+    assert len(cls.matrix("offload")) == 24
+    args = SimpleNamespace(int8="w8", config="cfg", overlap=64, seed=42, overrides=[])
+    for c in cls.matrix("all-off"):
+        bases = [base for _, base in report.comparison_bases(c)]
+        phase, = [b for b in bases if b in cls.matrix("quant")]
+        dit, = [b for b in bases if b in cls.matrix("dit-off")]
+        common = []
+        for case, enabled, keep in [(phase, "true", "true"), (dit, "false", "true"), (c, "false", "false")]:
+            opts = dict(x.split("=", 1) for x in bench3.command(case, "speed", tmp_path, args)[7:])
+            assert opts.pop("parallelism.dit_cpu_offload") == enabled
+            assert opts["parallelism.dit_cpu_offload_for_decode"] == "false"
+            assert opts.pop("parallelism.text_encoder_cpu_offload") == opts.pop("model.vae.cpu_offload") == keep
+            common.append(opts)
+        assert common[0] == common[1] == common[2]
+
+
 def test_matrix(tmp_path, capsys):
     cases = list(bench3.QuantCase.matrix())
     assert len(cases) == len({c.label for c in cases}) == 28
