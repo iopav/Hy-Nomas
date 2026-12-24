@@ -300,14 +300,17 @@ def run_jobs(args, parser, root, jobs, devices, env):
         saved = {k: vars(args)[k] for k in ("config", "seed", "tile", "overlap", "no_warmup",
                                             "overrides", "suite", "case")}
         (root / "bench2.json").write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    from wait8 import monitored
     failed_speed = set()
-    for i, (case, groups, phase, path, cmd, settings) in enumerate(pending, 1):
+    for i, (case, groups, phase, path, cmd, settings) in monitored(pending, results, dry_run=args.dry_run):
         world = case.sp * case.tp
         key = (case.label, phase)
         print(f"[{i}/{len(pending)}] {path} {','.join(groups)} GPUs={settings['CUDA_VISIBLE_DEVICES']}", flush=True)
         if args.dry_run:
             continue
-        if case in failed_speed:
+        if phase == "speed":
+            failed_speed.discard(case)
+        elif case in failed_speed:
             results[key] = dict(case=case.label, phase=phase, status="skipped", error="speed failed")
             save_tables(root, results)
             continue

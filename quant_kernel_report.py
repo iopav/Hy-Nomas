@@ -1,0 +1,104 @@
+"""Read GPU kernel events from BenchINT8 Chrome traces without loading PyTorch."""
+from collections import Counter
+import gzip
+import json
+import math
+import re
+from statistics import mean
+import zlib
+
+
+KERNELS = {
+    "quantize128": "_quantize128",
+    "gemm128": "_gemm128",
+    "kv_quant": "_quantize_rows",
+    "kv_dequant": "_dequantize_rows",
+    "flex": "flex_attention",
+}
+EVENTS = re.compile(r'"traceEvents"\s*:\s*\[')
+SEPARATOR = re.compile(r'[\s,]*')
+
+
+def events(path):
+    """Advance a cursor within each chunk rather than copying a whole trace per event."""
+    decoder = json.JSONDecoder()
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        data = ""
+        while not (match := EVENTS.search(data)):
+            chunk = stream.read(131072)
+            if not chunk:
+                raise ValueError("missing traceEvents")
+            data = data[-128:] + chunk
+        pos = match.end()
+        while True:
+            pos = SEPARATOR.match(data, pos).end()
+            if data.startswith("]", pos):
+                # Drain the footer so gzip can validate its checksum.
+                while stream.read(131072):
+                    pass
+                return
+            try:
+                event, pos = decoder.raw_decode(data, pos)
+            except json.JSONDecodeError:
+                chunk = stream.read(131072)
+                if not chunk or len(data) - pos > 64 * 1024**2:
+                    raise ValueError("invalid or truncated trace event")
+                data, pos = data[pos:] + chunk, 0
+                continue
+            if not isinstance(event, dict):
+                raise ValueError("invalid trace event")
+            yield event
+
+
+def summarize_trace(path):
+    calls, elapsed = Counter(), Counter()
+    seen = False
+    for event in events(path):
+        if event.get("cat") != "kernel" or event.get("ph") != "X":
+            continue
+        duration = float(event["dur"])
+        if not math.isfinite(duration) or duration < 0:
+            raise ValueError("invalid kernel duration")
+        seen = True
+        name = event["name"].lower()
+        for key, needle in KERNELS.items():
+            if needle in name or (key == "flex" and "flex_attn" in name):
+                elapsed[key] += duration
+                calls[key] += 1
+                break
+    if not seen:
+        raise ValueError("no GPU kernels")
+    result = {}
+    for key in KERNELS:
+        result[key + "_calls"] = calls[key]
+        result[key + "_ms"] = elapsed[key] / 1000
+        if calls[key]:
+            result[key + "_avg_us"] = elapsed[key] / calls[key]
+    total = elapsed["quantize128"] + elapsed["gemm128"]
+    if total:
+        result["quantize128_pct"] = elapsed["quantize128"] * 100 / total
+    return result
+
+
+def case_kernels(root, row):
+    ranks = []
+    for rank in range(row["sp"] * row["tp"]):
+        path = root / row["case"] / "operators" / f"sample.rank{rank}.chrome_trace.json.gz"
+        item = {k: row[k] for k in ("id", "case", "resolution", "compute", "vae_format", "operators")}
+        item.update(rank=rank, status="无 Trace")
+        if path.is_file():
+            try:
+                item.update(summarize_trace(path))
+                item["status"] = "ok"
+            except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, zlib.error) as exc:
+                item["status"] = f"Trace 无效 ({exc})"
+        ranks.append(item)
+    good = [r for r in ranks if r["status"] == "ok"]
+    row["trace_ranks"] = len(good)
+    if good:
+        for key in KERNELS:
+            row["mean_" + key + "_ms"] = mean(r[key + "_ms"] for r in good)
+        q, g = row["mean_quantize128_ms"], row["mean_gemm128_ms"]
+        if q + g:
+            row["quantize128_pct"] = 100 * q / (q + g)
+    return ranks

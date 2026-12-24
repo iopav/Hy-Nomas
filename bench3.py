@@ -159,28 +159,44 @@ def command(case, phase, path, args):
     }
     options.update(case.options(args))
     protected = set(options) | {"parallelism.sp_size", "parallelism.tp_size", "experiment"}
+    overrides = []
     for item in args.overrides:
         key, sep, _ = item.partition("=")
         key = key.lstrip("+")
+        if key == "model.vae.checkpoint" and "model.vae.checkpoint" in options:
+            continue  # Only the FP8 case swaps the inherited BF16 decoder checkpoint.
         if key.startswith("inference.sliding_window.") or not sep or not re.fullmatch(r"\w+(?:\.\w+)*", key) or any(
                 k == key or k.startswith(key + ".") for k in protected):
             raise ValueError(f"Invalid or controlled Hydra override: {item}")
+        overrides.append(item)
     return ["bash", "scripts/inference/inference_from_config.sh", args.config,
-            "--sp-size", str(case.sp), "--tp-size", str(case.tp), *args.overrides,
+            "--sp-size", str(case.sp), "--tp-size", str(case.tp), *overrides,
             *(f"{k}={str(v).lower() if isinstance(v, bool) else v}" for k, v in options.items())]
 
 
 def reuse_inputs(args):
     src = args.from_run
-    if src.is_dir() and (src / "bench3.json").is_file():
-        previous = json.loads((src / "bench3.json").read_text(encoding="utf-8"))
+    previous = {}
+    for name in ("benchint8vae.json", "benchint8.json", "bench3.json"):
+        if not (src / name).is_file():
+            continue
+        previous = json.loads((src / name).read_text(encoding="utf-8"))
         args.bf16 = args.bf16 or previous.get("bf16")
         args.int8 = args.int8 or previous.get("int8")
+        if args.benchmark == "benchint8vae":
+            args.vae_fp8 = args.vae_fp8 or previous.get("vae_fp8")
+        break
     if src.is_dir():
         src = next(iter(sorted(src.rglob("command.json"))), None)
         if not src:
             raise ValueError("No command.json under --from-run")
     argv = json.loads(src.read_text(encoding="utf-8"))["argv"]
+    if "model.vae.deepgemm_fp8=true" in argv:
+        if args.benchmark == "benchint8vae":
+            args.vae_fp8 = args.vae_fp8 or next((a.split("=", 1)[1] for a in argv
+                                               if a.startswith("model.vae.checkpoint=")), None)
+        argv = [a for a in argv if not a.startswith("model.vae.checkpoint=")]
+        argv.extend(a for a in previous.get("overrides", []) if a.startswith("model.vae.checkpoint="))
     if argv[:2] != ["bash", "scripts/inference/inference_from_config.sh"]:
         raise ValueError("Expected an offline benchmark command.json")
     args.config = args.config or argv[2]
@@ -307,11 +323,19 @@ def copy_pass(root, path, source, record):
 
 def restore(args):
     root = args.resume
+    if args.benchmark == "benchint8vae" and not (root / "benchint8vae.json").exists():
+        raise ValueError("Use --from-run OLD_DIR --output NEW_DIR for the first BenchINT8VAE run")
     saved = json.loads((root / f"{args.benchmark}.json").read_text(encoding="utf-8"))
+    if args.benchmark == "benchint8vae" and saved.get("vae_fp8"):
+        if args.vae_fp8 and args.vae_fp8 != saved["vae_fp8"]:
+            raise ValueError("Cannot change --vae-fp8 during resume")
+        args.vae_fp8 = saved["vae_fp8"]
     if saved.get("history") != "recent":
         raise ValueError(f"Bench3 requires recent history. Use --from-run {root} --output NEW_DIR instead of --resume.")
     # Legacy full runs did not record a suite. Let main select today's full matrix.
     new_scope = (args.suite in OFFLOAD_SUITES and args.suite != saved.get("suite")) or args.suite == "full"
+    if args.benchmark == "benchint8vae" and args.suite and args.suite != saved.get("suite"):
+        new_scope = True
     for key in SAVED_KEYS:
         if new_scope and key == "case":
             continue
@@ -332,8 +356,8 @@ def main(argv=None, *, case_type=QuantCase):
     parser.add_argument("--int8", help="W8 DiT safetensors or manifest directory")
     parser.add_argument("--case", type=int, help="one case number in the full matrix")
     parser.add_argument("--suite", choices=case_type.suites,
-                        help="all keeps the original grid. INT8 opt-ins: dit-off (DiT only), "
-                             "all-off (text, DiT, VAE), offload (phase plus both off modes)")
+                        help=getattr(case_type, "suite_help", "all keeps the original grid. INT8 opt-ins: "
+                                     "dit-off (DiT only), all-off (text, DiT, VAE), offload (phase plus both off modes)"))
     parser.add_argument("--config")
     parser.add_argument("--from-run", type=Path, help="previous grid directory or command.json"
                         + (" (defaults to full: 44 cases including INT8 offload tests)" if case_type is QuantCase else ""))
@@ -341,6 +365,8 @@ def main(argv=None, *, case_type=QuantCase):
         parser.add_argument("--reuse", action="append", type=Path, default=[], metavar="DIR",
                             help="reuse complete matching passes from a bench2/bench3 run (repeatable)")
     else:
+        if case_type.benchmark == "benchint8vae":
+            parser.add_argument("--vae-fp8", help="serialized PixelUMM FP8 file")
         parser.set_defaults(reuse=[])
     dest = parser.add_mutually_exclusive_group()
     dest.add_argument("--output", type=Path)
@@ -378,6 +404,8 @@ def main(argv=None, *, case_type=QuantCase):
         if args.past_frames < 1:
             parser.error("--past-frames must be positive")
         print(f"History: recent, past_frames={args.past_frames}")
+        if args.suite not in case_type.suites:
+            parser.error(f"Invalid suite for {args.benchmark}: {args.suite}")
         cases = case_type.matrix(args.suite, tile=args.tile)
         if args.case is not None:
             full = list(case_type.catalog(args.tile))
@@ -433,7 +461,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
         with (root / "summary.csv").open(encoding="utf-8-sig", newline="") as stream:
             for old in csv.DictReader(stream):
                 results[old["case"], old["phase"]] = old
-    if args.reuse or args.suite in OFFLOAD_SUITES:
+    if args.reuse or args.suite in OFFLOAD_SUITES or args.benchmark == "benchint8vae":
         # A restricted --suite can have no local successes but still share a run with other cases.
         for old in results.values():
             if old.get("status") != "ok" or not all(old.get(k) for k in SIGNATURE_KEYS):
@@ -475,7 +503,17 @@ def run_jobs(args, parser, root, jobs, devices, env):
     manifest = root / f"{args.benchmark}.json"
     if not args.dry_run and not manifest.exists():
         saved = {k: vars(args)[k] for k in SAVED_KEYS}
+        if args.benchmark == "benchint8vae":
+            saved["vae_fp8"] = args.vae_fp8
         manifest.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    elif not args.dry_run and args.benchmark == "benchint8vae":
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        saved.update(vae_fp8=args.vae_fp8)
+        if args.case is None and args.suite in ("all", "offload"):
+            saved.update(suite=args.suite, case=None)
+        temp = manifest.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+        temp.replace(manifest)
     elif not args.dry_run and args.suite in ("all", "full") and args.case is None:
         # Publish the expanded scope for report.py only after validating existing jobs.
         saved = json.loads(manifest.read_text(encoding="utf-8"))
@@ -508,14 +546,17 @@ def run_jobs(args, parser, root, jobs, devices, env):
                 save_tables(root, results)
         print(f"Local: {len(jobs)-len(pending)}, reused: {len(pending)-len(remaining)}, pending: {len(remaining)}")
         pending = remaining
+    from wait8 import monitored
     failed_speed = set()
-    for i, (case, groups, phase, path, cmd, settings) in enumerate(pending, 1):
+    for i, (case, groups, phase, path, cmd, settings) in monitored(pending, results, dry_run=args.dry_run):
         world = case.sp * case.tp
         key = (case.label, phase)
         print(f"[{i}/{len(pending)}] {path} {','.join(groups)} GPUs={settings['CUDA_VISIBLE_DEVICES']}", flush=True)
         if args.dry_run:
             continue
-        if case in failed_speed:
+        if phase == "speed":
+            failed_speed.discard(case)
+        elif case in failed_speed:
             results[key] = dict(case=case.label, phase=phase, status="skipped", error="speed failed")
             save_tables(root, results)
             continue

@@ -1,4 +1,4 @@
-"""Summarize a benchmark_5090, bench2, bench3 or benchint8 run offline."""
+"""Summarize a benchmark_5090, bench2, bench3, benchint8 or benchint8vae run offline."""
 import argparse
 from collections import Counter, defaultdict
 import csv
@@ -14,6 +14,8 @@ from statistics import mean
 import bench2
 from bench3 import QuantCase
 from benchint8 import ComputeCase
+from benchint8vae import VaeCase
+from quant_kernel_report import KERNELS, case_kernels
 
 PHASES = ("speed", "modules", "operators")
 SIGNATURE = ("actual_hw", "prompt_sha256", "seed", "steps", "frames", "playback_fps",
@@ -79,7 +81,7 @@ def load_grid(root, rows, warnings, grid):
 
 def load_run(root):
     rows, warnings = {}, []
-    manifest = next((root / name for name in ("benchint8.json", "bench3.json")
+    manifest = next((root / name for name in ("benchint8vae.json", "benchint8.json", "bench3.json")
                      if (root / name).exists()), root / "bench2.json")
     settings = {}
     if manifest.exists():
@@ -110,9 +112,10 @@ def load_run(root):
         return load_grid(root, rows, warnings, grid)
     tile = int(settings.get("tile", 0))
     observed = {k[0] for k in rows} | {p.name for p in root.glob("*_dit-*_tile*") if p.is_dir()}
-    compute = manifest.name == "benchint8.json" or any("_compute-" in label for label in observed)
+    vae = manifest.name == "benchint8vae.json" or any("_pixelumm-" in label for label in observed)
+    compute = vae or manifest.name == "benchint8.json" or any("_compute-" in label for label in observed)
     quant = compute or manifest.name == "bench3.json" or any("_w-" in label for label in observed)
-    case_type = ComputeCase if compute else QuantCase
+    case_type = VaeCase if vae else ComputeCase if compute else QuantCase
     make_matrix = case_type.matrix if quant else bench2.matrix
     all_cases = list(case_type.catalog(tile) if quant else make_matrix("all", tile))
     numbers = {c.label: i for i, c in enumerate(all_cases, 1)}
@@ -146,7 +149,7 @@ def load_run(root):
         cases[label] = bench2.Case(int(h), int(w), int(size), stream == "1", text == "1",
                                    dit, vae == "1", int(sp), int(tp))
     if not cases:
-        raise ValueError("找不到实验配置，请指定 benchmark_5090、bench2、bench3 或 benchint8 的结果目录")
+        raise ValueError("找不到实验配置，请指定 benchmark_5090、bench2、bench3、benchint8 或 benchint8vae 的结果目录")
     if quant:
         for label, case in cases.items():
             saved = rows.get((label, "speed"), {})
@@ -312,6 +315,8 @@ def comparison_bases(c):
             return [("SegAR · Dense → Sparse", replace(c, sparse=False))]
         return []
     candidates = []
+    if isinstance(c, VaeCase) and c.vae_format != "bf16":
+        candidates.append(("PixelUMM BF16 → FP8", replace(c, vae_format="bf16")))
     if isinstance(c, ComputeCase) and c.compute != "none":
         candidates.append((f"W8A16 → W8A8 ({c.compute})", replace(c, compute="none")))
     if isinstance(c, QuantCase):
@@ -355,7 +360,9 @@ def comparisons(cases, rows):
                         baseline_case=base.label, target_case=c.label)
             if isinstance(c, QuantCase):
                 if isinstance(c, ComputeCase):
-                    pair.update(baseline_compute=base.compute, target_compute=c.compute)
+                    pair.update(baseline_compute=base.compute, target_compute=c.compute,
+                                baseline_vae=getattr(base, "vae_format", "bf16"), target_vae=getattr(c, "vae_format", "bf16"),
+                                baseline_vae_cpu=base.vae_cpu, target_vae_cpu=c.vae_cpu)
                 pair.update(history=c.history, past_frames=c.past_frames, gamma=c.gamma,
                             baseline_sp=base.sp, baseline_tp=base.tp, target_sp=c.sp, target_tp=c.tp,
                             baseline_dit=base.dit_precision, target_dit=c.dit_precision,
@@ -644,7 +651,7 @@ def reuse_summary(row):
     return " · ".join(labels)
 
 
-def case_detail(root, row, pairs):
+def case_detail(root, row, pairs, kernels=None):
     folder = root / row["case"]
     world = row["sp"] * row["tp"]
     cards = [("generated_fps", "生成 FPS"), ("realtime_ratio", "实时倍率"),
@@ -655,6 +662,12 @@ def case_detail(root, row, pairs):
                                   for k, label in cards) + "</header>"
     html += table("运行状态", "目录 " + escape(row["case"]), [row],
                   [("speed", "测速"), ("modules", "模块"), ("operators", "算子与通信"), ("notes", "诊断")])
+    if kernels:
+        html += table("逐卡量化与注意力内核", "仅计 operators Trace 中匹配名称的 GPU 内核。0 表示有 GPU 记录但未匹配，"
+                      "空值表示缺失或无法计算。Flex 按名称匹配，可同时包含 DiT 和 VAE。失败轮次仅供诊断。",
+                      kernels, [("rank","Rank"), ("status","Trace"), ("quantize128_pct","激活量化 %")] +
+                      [(key + suffix, label + unit) for key, label in KERNELS.items()
+                       for suffix, unit in (("_calls"," 次数"), ("_ms"," 累计 ms"), ("_avg_us"," 平均 μs"))])
     reused = [dict(phase=p, source=row[p+"_reused_from"]) for p in PHASES if row.get(p+"_reused_from")]
     if reused:
         html += table("旧结果来源", "这些轮次复用已有测量，未重新推理。", reused,
@@ -715,7 +728,7 @@ def case_detail(root, row, pairs):
     return html
 
 
-def render(root, rows, pairs, warnings):
+def render(root, rows, pairs, warnings, kernels=None):
     ids = [("id", "编号"), ("resolution", "请求尺寸")]
     valid = [r for r in rows if r["speed"] == "ok"]
     bad = [r for r in rows if r["notes"] or any(r[p] != "ok" for p in PHASES)]
@@ -746,7 +759,7 @@ def render(root, rows, pairs, warnings):
                 r["config"] += f' / γ={r["gamma"]}'
             if "compute" in r:
                 mode = "W8A16 (none)" if r["compute"] == "none" else f'W8A8 ({r["compute"]})'
-                r["config"] = mode + " · " + r["config"]
+                r["config"] = mode + " · PixelUMM " + r["vae_format"].upper() + " · " + r["config"]
     options = "".join(f"<option>{v}</option>" for v in dict.fromkeys(r["resolution"] for r in rows))
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Hy-Nomas 离线实验</title>
@@ -797,10 +810,17 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
             r["reused_phases"] = ", ".join(p for p in PHASES if r.get(p+"_reused_from"))
             r["reuse_sources"] = reuse_summary(r)
         if "compute" in rows[0]:
-            title = "BenchINT8 · DiT 计算精度对照"
+            title = ("BenchINT8VAE · PixelUMM 精度与卸载" if "_pixelumm-" in rows[0]["case"]
+                     else "BenchINT8 · DiT 计算精度对照")
             hint = ("none 为 W8A16 基线。img_mlp 仅对图像 MLP 启用 W8A8，all_linear 覆盖全部受支持的 INT8 线性层。"
                     "计算范围来自实验配置，KV 列表示缓存存储精度。")
-            extra = [("compute", "W8A8 范围")]
+            extra = [("compute", "W8A8 范围"), ("vae_format", "PixelUMM 精度")]
+            page += table("Group 128 与 PixelUMM 内核耗时", "单位为 ms，按有效 Trace 卡数取每卡累计耗时的平均值。"
+                          "激活量化占比 = 量化 / (量化 + GEMM)。内核可能重叠，不能加总推算生成时间。"
+                          "逐卡次数、均值与失败原因见 Case 详情或 kernels.csv。",
+                          rows, ids + extra + [("vae_cpu","VAE 卸载"), ("operators","算子轮"),
+                          ("trace_ranks","有效卡数"), ("generated_fps","FPS"), ("quantize128_pct","激活量化 %")] +
+                          [("mean_" + key + "_ms", name) for key, name in KERNELS.items()])
         else:
             title = "Bench3 · 量化与并行实验"
             hint = ("精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
@@ -838,7 +858,7 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
                   ("avg_overlap_other_kernels_ms","重叠"), ("avg_nccl_only_ms","仅通信"), ("avg_nccl_pct_kernel_busy","忙碌占比 %"),
                   ("nccl_only_max_ms","最大仅通信"), ("nccl_rank","对应 Rank"), ("avg_sp_send_gib","每卡 SP 发送 GiB")])
     page += '</main><main id="detail" hidden></main>'
-    page += "".join(f'<template id="case-{i}">{case_detail(root, r, pairs)}</template>'
+    page += "".join(f'<template id="case-{i}">{case_detail(root, r, pairs, (kernels or {}).get(r["case"]))}</template>'
                     for i, r in enumerate(rows))
     return page + """<script>
     const byId = id => document.getElementById(id);
@@ -875,11 +895,21 @@ def export(root):
     cases, numbers, records, warnings = load_run(root)
     mapped = {c: summarize(root, c, numbers.get(c.label, "?"), records) for c in cases}
     rows = list(mapped.values())
+    for row in rows:
+        if "compute" in row:
+            row.setdefault("vae_format", "bf16")
     pairs = comparisons(cases, mapped)
     output = root / "report"
     output.mkdir(exist_ok=True)
-    page = render(root, rows, pairs, warnings)
+    kernels = {r["case"]: case_kernels(root, r) for r in rows if "compute" in r}
+    page = render(root, rows, pairs, warnings, kernels)
+    extra_tables = []
+    if kernels:
+        extra_tables.append(("kernels.csv", [rank for group in kernels.values() for rank in group],
+                             ["id", "rank", "status", "compute", "vae_format", "quantize128_pct"] +
+                             [key + suffix for key in KERNELS for suffix in ("_calls", "_ms", "_avg_us")]))
     for name, data, fields in [
+        *extra_tables,
         ("results.csv", rows, ["id", "resolution", "config", *PHASES, "generated_fps", "realtime_ratio",
                                "peak_allocated_gib", "seconds", "first_frame_ar_s", "blocking_decode_s",
                                "top_stage", "top_pct", "avg_nccl_only_ms", "notes", "case",
@@ -910,7 +940,7 @@ def export(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="benchmark_5090, bench2, bench3 or benchint8 output directory")
+    parser.add_argument("root", type=Path, help="benchmark_5090, bench2, bench3, benchint8 or benchint8vae output directory")
     try:
         export(parser.parse_args().root)
     except IO_ERRORS as exc:

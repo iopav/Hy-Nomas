@@ -187,16 +187,21 @@ def main():
     env["HY_GRID_WARMUP"] = str(int(not args.no_warmup))
     root.mkdir(parents=True, exist_ok=False)
     (root / "preset.yaml").write_bytes(Path(args.config).read_bytes())
-    results, reference = [], None
-    for i, (label, phase, path, rollout, sparse, cmd) in enumerate(jobs, 1):
+    from wait8 import monitored
+    results, reference = {}, None
+    for i, (label, phase, path, rollout, sparse, cmd) in monitored(jobs, results, grid5090=True):
+        if (label, phase) in results and path.exists():
+            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+                parser.error(f"Unsafe retry directory: {path}")
+            path.rename(path.with_name(phase + datetime.now().strftime(".previous_%Y%m%d_%H%M%S_%f")))
         path.mkdir(parents=True)
         print(f"[{i}/{len(jobs)}] {path}", flush=True)
         if cmd is None:
-            results.append(dict(case=label, phase=phase, status="UNSUPPORTED", folder=str(path),
-                                reason="Native sparse attention requires cache_txt=True"))
-            write_csv(root / "summary.csv", results)
+            results[label, phase] = dict(case=label, phase=phase, status="UNSUPPORTED", folder=str(path),
+                                         reason="Native sparse attention requires cache_txt=True")
+            write_csv(root / "summary.csv", results.values())
             if phase == "speed":
-                write_csv(root / "fps.csv", [r for r in results if r["phase"] == "speed"])
+                write_csv(root / "fps.csv", [r for r in results.values() if r["phase"] == "speed"])
             continue
         env["HY_GRID_PASS"] = phase
         settings = {k: env[k] for k in ("CUDA_VISIBLE_DEVICES", "HY_GRID_WARMUP", "HY_GRID_PASS",
@@ -218,13 +223,13 @@ def main():
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
             row.update(status="failed", error=str(exc))
             print(f"FAILED {path}: {exc}", file=sys.stderr)
-        results.append(row)
-        write_csv(root / "summary.csv", results)
-        speeds = [r for r in results if r["phase"] == "speed"]
+        results[label, phase] = row
+        write_csv(root / "summary.csv", results.values())
+        speeds = [r for r in results.values() if r["phase"] == "speed"]
         if speeds:
             write_csv(root / "fps.csv", speeds)
     print(root / "summary.csv")
-    return int(any(row["status"] == "failed" for row in results))
+    return int(any(row["status"] == "failed" for row in results.values()))
 
 
 if __name__ == "__main__":

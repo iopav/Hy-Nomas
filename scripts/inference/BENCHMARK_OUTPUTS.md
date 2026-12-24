@@ -323,7 +323,11 @@ nohup python -u wait8.py -- python bench2.py --resume output/b2 > wait.log 2>&1 
 tail -f wait.log
 ```
 
-`wait.log` 由上面命令的重定向创建，记录监控状态和调度进度。每轮的模型输出仍在对应的 `run.log`。`wait8.py` 只在启动命令前检查一次连续空闲条件，默认每 10 秒轮询，连续 60 秒满足八卡无计算进程、每卡显存使用不超过 512 MiB 且利用率不超过 5% 才放行。它不预留 GPU，也不在每组之间重新排队。
+`wait.log` 记录监控状态和调度进度，每轮模型输出在对应的 `run.log`。wait8 默认每 10 秒轮询，首次启动、检测到占卡或某轮失败后，要求连续 60 秒八卡无计算进程、每卡显存使用不超过 512 MiB 且利用率不超过 5%。成功后下一轮前会立即复查，仍空闲就直接继续。它不预留 GPU，也不会中断正在执行的推理。
+
+通过 wait8 启动 benchmark_5090、bench2、bench3、benchint8、benchint8vae 时，失败轮次排到队尾，成功轮次保留。speed 失败会暂缓该组剩余 profiling，modules 失败不阻塞 operators。每次重试前把失败目录归档到同级 .previous_ 时间戳目录。持续 OOM 或依赖错误也会反复重试并占用磁盘，请留意日志。参数错误、权重文件缺失等调度启动错误会直接退出。其他普通命令只能按整条命令重试。使用 `wait8.py --once -- ...` 可恢复原先仅启动一次的行为。
+
+需要 Ctrl+C 停止时在前台运行，例如 `python -u wait8.py -- python benchint8vae.py --resume output/vae`。后台运行时对 tail -f 按 Ctrl+C 只停止查看日志。直接执行 benchmark 或用 --check 不会进入自动重试。
 
 1. **续跑判定**。脚本校验预设副本、命令和记录的环境。仅当 `summary.csv` 对应行是 `ok` 且关键报告存在并非空时跳过。成功的 speed 可以直接复用，缺失的 modules 或 operators 会补跑。默认恢复三轮，即使上次只指定了 `--speed-only`。若仍只测速，续跑时也加该参数。
 2. **旧目录**。没有 `bench2.json` 时，从旧版 bench2 的 `speed/command.json` 恢复共同输入。旧版未保存完整的实验范围，默认按全套补齐。只补一组可指定 `--case 19`，只补某类可指定 `--suite stream` 等。第一套 `grid_*` 目录不能作为 bench2 的续跑目录。

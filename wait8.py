@@ -1,4 +1,4 @@
-"""Wait for eight idle GPUs and launch once. Run inside the inference container.
+"""Wait for eight idle GPUs and retry failed passes until success or Ctrl+C.
 
 python wait8.py 1 --from-run output/grid_01
 python wait8.py -- python bench2.py --from-run output/grid_01
@@ -7,11 +7,16 @@ python wait8.py --check
 import argparse
 import csv
 from datetime import datetime
+import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+
+
+POLICY = "HY_WAIT8_POLICY"
+GRIDS = {"bench2.py", "bench3.py", "benchint8.py", "benchint8vae.py", "benchmark_5090.py"}
 
 
 def report(message):
@@ -46,7 +51,7 @@ def busy_gpus(memory, util):
             if uuid in active or used > memory or load > util]
 
 
-def wait(args):
+def wait(args, *, recheck=False):
     since = None
     while True:
         try:
@@ -59,17 +64,58 @@ def wait(args):
         else:
             now = time.monotonic()
             if busy:
+                recheck = False
                 since = None
                 report("Busy: " + ", ".join(busy))
             else:
                 if since is None:
                     since = now
                 report(f"All 8 GPUs idle for {int(now - since)}s")
-                if now - since >= args.idle:
+                if recheck or now - since >= args.idle:
                     return True
             if args.check:
                 return not busy
+        recheck = False
         time.sleep(args.interval)
+
+
+def monitored(jobs, results, *, grid5090=False, dry_run=False):
+    """Yield indexed passes. The caller persists the result before requesting another."""
+    policy = os.environ.get(POLICY)
+    if not policy or dry_run:
+        yield from enumerate(jobs, 1)
+        return
+    args = argparse.Namespace(**json.loads(policy), check=False)
+    pending = list(enumerate(jobs, 1))
+    retry = False
+    while pending:
+        again, blocked = [], set()
+        for i, job in pending:
+            if grid5090:
+                label, phase, path = job[:3]
+            else:
+                case, _, phase, path = job[:4]
+                label = case.label
+            key = (label, phase)
+            if key[0] in blocked:
+                again.append((i, job))
+                continue
+            if grid5090 and job[-1] is None:
+                yield i, job
+                continue
+            if retry and args.idle == 0:
+                time.sleep(args.interval)
+            wait(args, recheck=not retry)
+            yield i, job
+            retry = results[key]["status"] == "failed"
+            if retry:
+                report(f"Failed {path}. Waiting for all GPUs again; queued for retry.")
+                again.append((i, job))
+                if phase == "speed":
+                    blocked.add(key[0])
+        pending = again
+        if pending:
+            report(f"Retry sweep: {len(pending)} unfinished passes")
 
 
 def one_case(number, options, preview):
@@ -85,6 +131,7 @@ def main(argv=None):
     parser.add_argument("--memory", type=int, default=512, help="maximum used MiB per GPU")
     parser.add_argument("--util", type=int, default=5, help="maximum GPU utilization percent")
     parser.add_argument("--check", action="store_true", help="check once without launching")
+    parser.add_argument("--once", action="store_true", help="only wait at launch, without retries")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     cmd = args.command
@@ -110,14 +157,27 @@ def main(argv=None):
                 parser.error("CUDA_VISIBLE_DEVICES must expose eight distinct GPUs")
     if not shutil.which("nvidia-smi"):
         parser.error("nvidia-smi not found")
-    if not wait(args):
-        return 1
     if args.check:
-        return 0
-    report(f"Starting {'bench2 case ' if cmd[0].isdigit() else ''}{cmd[0]} once")
+        return 0 if wait(args) else 1
     if cmd[0].isdigit():
-        return one_case(number, cmd[1:], False)
-    return subprocess.call(cmd)
+        cmd = [sys.executable, os.path.join(os.path.dirname(__file__), "bench2.py"),
+               "--case", str(number), *cmd[1:]]
+    grid = any(os.path.basename(token) in GRIDS for token in cmd[:3])
+    env = os.environ.copy()
+    env.pop(POLICY, None)
+    if grid and not args.once:
+        env[POLICY] = json.dumps({k: getattr(args, k) for k in ("memory", "util", "idle", "interval")})
+    while True:
+        wait(args)
+        report(f"Starting {cmd[0]}")
+        code = subprocess.call(cmd, env=env)
+        # Grids retry inside the scheduler to preserve --output and the original inputs.
+        # A scheduler-level error (e.g. invalid arguments) cannot be fixed by GPU idleness.
+        if grid or args.once or code in (0, 130, -2):
+            return code
+        report(f"Command exited {code}. Waiting to retry.")
+        if args.idle == 0:
+            time.sleep(args.interval)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,11 @@
+import gzip
 import json
 
 import pytest
 
 import bench2
 from benchint8 import ComputeCase
+from benchint8vae import VaeCase
 import report
 
 
@@ -52,6 +54,38 @@ def test_reuse_summary():
     row["operators_reused_from"] = "/other/b2/case1/operators"
     assert report.reuse_summary(row) == "/data/b2（speed, modules） · /other/b2（operators）"
     assert report.reuse_summary({}) == ""
+
+
+def test_quant_traces(tmp_path):
+    (tmp_path / "benchint8vae.json").write_text('{"suite":"all","history":"recent","past_frames":18}')
+    cases = list(VaeCase.matrix())
+    bench2.write_csv(tmp_path / "summary.csv", [speed(c) for c in cases])
+    folder = tmp_path / cases[-1].label / "operators"
+    folder.mkdir(parents=True)
+    def trace(rank, names):
+        with gzip.open(folder / f"sample.rank{rank}.chrome_trace.json.gz", "wt") as f:
+            json.dump(dict(traceEvents=[dict(cat="cpu_op", name="_gemm128", ph="X", dur=10000,
+                                             args={"long": "a" * 150000})] +
+                           [dict(cat="kernel", name=k, ph="X", dur=v) for k, v in names]), f)
+    trace(0, [("_quantize128", 100), ("_gemm128", 200), ("_gemm128", 100),
+              ("_dequantize_rows", 50), ("_quantize_rows", 40), ("triton_flex_attention_0", 15)])
+    trace(1, [("unrelated", 1000)])
+    (folder / "sample.rank2.chrome_trace.json.gz").write_bytes(b"bad")
+    report.export(tmp_path)
+    rows = results(tmp_path, "kernels.csv")
+    assert len(rows) == 32
+    first, empty, bad, missing = rows[-8:-4]
+    assert first["gemm128_calls"] == "2" and float(first["gemm128_avg_us"]) == 150
+    assert float(first["quantize128_pct"]) == 25 and float(first["kv_quant_ms"]) == 0.04
+    assert float(first["flex_ms"]) == 0.015
+    assert empty["gemm128_calls"] == "0" and not empty["quantize128_pct"]
+    assert "无效" in bad["status"] and not bad["gemm128_ms"]
+    assert missing["status"] == "无 Trace" and not missing["gemm128_calls"]
+    assert float(results(tmp_path)[-1]["mean_gemm128_ms"]) == 0.15
+    pairs = results(tmp_path, "comparisons.csv")
+    assert sum(r["comparison"] == "PixelUMM BF16 → FP8" for r in pairs) == 2
+    assert len(pairs) == 4 and sum(r["comparison"].startswith("W8A16") for r in pairs) == 2
+    assert "_gemm128" in (tmp_path / "report/index.html").read_text(encoding="utf-8")
 
 
 def test_partial_run(tmp_path):
