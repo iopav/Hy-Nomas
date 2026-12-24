@@ -3,6 +3,7 @@ import json
 import pytest
 
 import bench2
+from benchint8 import ComputeCase
 import report
 
 
@@ -15,6 +16,32 @@ def speed(case, fps=12, **values):
 
 def results(root, name="results.csv"):
     return list(report.read_csv(root / "report" / name))
+
+
+def test_benchint8_report(tmp_path):
+    manifest = tmp_path / "benchint8.json"
+    manifest.write_text('{"suite":"quick","history":"recent","past_frames":18}')
+    a, b, c = ComputeCase.matrix("quick")
+    bench2.write_csv(tmp_path / "summary.csv", [
+        speed(a, actual_hw="480x832"), speed(b, 18, actual_hw="480x832"),
+        dict(case=c.label, phase="speed", status="failed", error="CUDA out of memory")])
+    report.export(tmp_path)
+    assert [r["compute"] for r in results(tmp_path)] == ["none", "img_mlp", "all_linear"]
+    ok, failed = results(tmp_path, "comparisons.csv")
+    assert ok["baseline_compute"] == "none" and ok["speedup"] == "1.5"
+    assert failed["target_compute"] == "all_linear" and not failed["speedup"]
+    html = (tmp_path / "report/index.html").read_text(encoding="utf-8")
+    assert "BenchINT8" in html and "W8A8 (img_mlp)" in html and "Bench3 ·" not in html
+    manifest.write_text('{"suite":"offload"}')
+    assert len(report.load_run(tmp_path)[0]) == 72
+    manifest.write_text('{"suite":"all"}')
+    cases = report.load_run(tmp_path)[0]
+    assert len(cases) == 36
+    assert sum(base in cases and name.startswith("W8A16") for case in cases
+               for name, base in report.comparison_bases(case)) == 24
+    manifest.unlink()
+    assert report.load_run(tmp_path)[0] == [report.replace(case, history="full", past_frames=None)
+                                           for case in (a, b, c)]
 
 
 def test_reuse_summary():

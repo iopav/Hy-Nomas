@@ -39,6 +39,12 @@ quick 是 480×832、phase offload、整段解码、INT8 KV，按 none、img_mlp
 
 summary.csv 和 fps.csv 记录原始指标。comparison.csv 只配对成功的 speed 结果，speedup 为同组基线秒数除以实验秒数，peak_delta_gib 为实验峰值减基线峰值。只运行单个 case 且没有对应基线时不产生对比行。核对 run.log 的层数、算子 trace 的 _quantize128 和 _gemm128，并检查同 seed 视频质量。速度对照不能代替生成质量评估。
 
+## 离线报告
+
+在仓库根目录执行 `python report.py output/int8`，将路径换成包含 benchint8.json 的实验目录。已有结果可以直接生成报告，无需重跑。打开 `report/index.html`，从下拉框选择 Case 查看逐卡数据、模块、算子和通信。仅测速的实验没有模块和算子明细。
+
+`report/results.csv` 的 compute 列记录请求的计算范围。`report/comparisons.csv` 中筛选 comparison 以 W8A16 开头的行，查看 img_mlp 和 all_linear 相对同配置 none 的加速比和显存变化。失败或输入不匹配时保留状态并留空加速比。
+
 ## 实现和撤销
 
 - configs/config.yaml 定义开关，hymm/pipeline/base.py 校验并选择层。

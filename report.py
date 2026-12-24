@@ -1,4 +1,4 @@
-"""Summarize a benchmark_5090, bench2 or bench3 run offline."""
+"""Summarize a benchmark_5090, bench2, bench3 or benchint8 run offline."""
 import argparse
 from collections import Counter, defaultdict
 import csv
@@ -13,6 +13,7 @@ from statistics import mean
 
 import bench2
 from bench3 import QuantCase
+from benchint8 import ComputeCase
 
 PHASES = ("speed", "modules", "operators")
 SIGNATURE = ("actual_hw", "prompt_sha256", "seed", "steps", "frames", "playback_fps",
@@ -78,7 +79,8 @@ def load_grid(root, rows, warnings, grid):
 
 def load_run(root):
     rows, warnings = {}, []
-    manifest = root / ("bench3.json" if (root / "bench3.json").exists() else "bench2.json")
+    manifest = next((root / name for name in ("benchint8.json", "bench3.json")
+                     if (root / name).exists()), root / "bench2.json")
     settings = {}
     if manifest.exists():
         try:
@@ -108,9 +110,11 @@ def load_run(root):
         return load_grid(root, rows, warnings, grid)
     tile = int(settings.get("tile", 0))
     observed = {k[0] for k in rows} | {p.name for p in root.glob("*_dit-*_tile*") if p.is_dir()}
-    quant = manifest.name == "bench3.json" or any("_w-" in label for label in observed)
-    make_matrix = QuantCase.matrix if quant else bench2.matrix
-    all_cases = list(QuantCase.catalog(tile) if quant else make_matrix("all", tile))
+    compute = manifest.name == "benchint8.json" or any("_compute-" in label for label in observed)
+    quant = compute or manifest.name == "bench3.json" or any("_w-" in label for label in observed)
+    case_type = ComputeCase if compute else QuantCase
+    make_matrix = case_type.matrix if quant else bench2.matrix
+    all_cases = list(case_type.catalog(tile) if quant else make_matrix("all", tile))
     numbers = {c.label: i for i, c in enumerate(all_cases, 1)}
     cases = {}
     if settings:
@@ -121,14 +125,14 @@ def load_run(root):
             c = all_cases[i-1]
             cases[c.label] = c
         else:
-            suite = settings.get("suite", "quant" if quant else "all")
+            suite = settings.get("suite", "quant" if quant and not compute else "all")
             cases = {c.label: c for c in make_matrix(suite, tile)}
     else:
         warnings.append("无有效实验清单，仅列出已发现的配置，无法确定原计划范围。")
     for label in sorted(observed - cases.keys()):
         if quant:
             match = re.search(r"_tile(\d+)_w-", label)
-            known = {c.label: c for c in QuantCase.catalog(int(match[1]))} if match else {}
+            known = {c.label: c for c in case_type.catalog(int(match[1]))} if match else {}
             if label in known:
                 cases[label] = known[label]
             else:
@@ -142,7 +146,7 @@ def load_run(root):
         cases[label] = bench2.Case(int(h), int(w), int(size), stream == "1", text == "1",
                                    dit, vae == "1", int(sp), int(tp))
     if not cases:
-        raise ValueError("找不到实验配置，请指定 benchmark_5090、bench2 或 bench3 的结果目录")
+        raise ValueError("找不到实验配置，请指定 benchmark_5090、bench2、bench3 或 benchint8 的结果目录")
     if quant:
         for label, case in cases.items():
             saved = rows.get((label, "speed"), {})
@@ -308,6 +312,8 @@ def comparison_bases(c):
             return [("SegAR · Dense → Sparse", replace(c, sparse=False))]
         return []
     candidates = []
+    if isinstance(c, ComputeCase) and c.compute != "none":
+        candidates.append((f"W8A16 → W8A8 ({c.compute})", replace(c, compute="none")))
     if isinstance(c, QuantCase):
         if c.dit_cpu == "off" and not c.text_cpu and not c.vae_cpu:
             candidates.append(("同时关闭文本与 VAE 卸载", replace(c, text_cpu=True, vae_cpu=True)))
@@ -348,6 +354,8 @@ def comparisons(cases, rows):
                         baseline_fps=a.get("generated_fps"), target_fps=b.get("generated_fps"),
                         baseline_case=base.label, target_case=c.label)
             if isinstance(c, QuantCase):
+                if isinstance(c, ComputeCase):
+                    pair.update(baseline_compute=base.compute, target_compute=c.compute)
                 pair.update(history=c.history, past_frames=c.past_frames, gamma=c.gamma,
                             baseline_sp=base.sp, baseline_tp=base.tp, target_sp=c.sp, target_tp=c.tp,
                             baseline_dit=base.dit_precision, target_dit=c.dit_precision,
@@ -736,6 +744,9 @@ def render(root, rows, pairs, warnings):
                 r["config"] += f' / {r["past_frames"]} 帧'
             if r["gamma"] is not None:
                 r["config"] += f' / γ={r["gamma"]}'
+            if "compute" in r:
+                mode = "W8A16 (none)" if r["compute"] == "none" else f'W8A8 ({r["compute"]})'
+                r["config"] = mode + " · " + r["config"]
     options = "".join(f"<option>{v}</option>" for v in dict.fromkeys(r["resolution"] for r in rows))
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Hy-Nomas 离线实验</title>
@@ -785,9 +796,17 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
         for r in rows:
             r["reused_phases"] = ", ".join(p for p in PHASES if r.get(p+"_reused_from"))
             r["reuse_sources"] = reuse_summary(r)
-        page += table("Bench3 · 量化与并行实验", "精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
-                      "用卡数为 SP × TP。TP 仅使用 BF16 权重。审计卡数来自实际 INT8 KV 记录，缺失值不代表零。",
-                      rows, ids + [("sp","SP"), ("tp","TP"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
+        if "compute" in rows[0]:
+            title = "BenchINT8 · DiT 计算精度对照"
+            hint = ("none 为 W8A16 基线。img_mlp 仅对图像 MLP 启用 W8A8，all_linear 覆盖全部受支持的 INT8 线性层。"
+                    "计算范围来自实验配置，KV 列表示缓存存储精度。")
+            extra = [("compute", "W8A8 范围")]
+        else:
+            title = "Bench3 · 量化与并行实验"
+            hint = ("精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
+                    "用卡数为 SP × TP。TP 仅使用 BF16 权重。审计卡数来自实际 INT8 KV 记录，缺失值不代表零。")
+            extra = []
+        page += table(title, hint, rows, ids + extra + [("sp","SP"), ("tp","TP"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
                                    ("past_frames","帧预算"), ("gamma","γ"), ("history_verified_ranks","策略确认卡数"),
                                    ("cpu_archive_gib_sum","CPU 归档合计 GiB"), ("stream","流式"),
                                    ("text_cpu","文本卸载"), ("dit_cpu","DiT 卸载"), ("vae_cpu","VAE 卸载"),
@@ -891,7 +910,7 @@ def export(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="benchmark_5090, bench2 or bench3 output directory")
+    parser.add_argument("root", type=Path, help="benchmark_5090, bench2, bench3 or benchint8 output directory")
     try:
         export(parser.parse_args().root)
     except IO_ERRORS as exc:
