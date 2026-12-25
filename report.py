@@ -815,7 +815,8 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
             hint = ("none 为 W8A16 基线。img_mlp 仅对图像 MLP 启用 W8A8，all_linear 覆盖全部受支持的 INT8 线性层。"
                     "计算范围来自实验配置，KV 列表示缓存存储精度。")
             extra = [("compute", "W8A8 范围"), ("vae_format", "PixelUMM 精度")]
-            page += table("Group 128 与 PixelUMM 内核耗时", "单位为 ms，按有效 Trace 卡数取每卡累计耗时的平均值。"
+            if kernels:
+                page += table("Group 128 与 PixelUMM 内核耗时", "单位为 ms，按有效 Trace 卡数取每卡累计耗时的平均值。"
                           "激活量化占比 = 量化 / (量化 + GEMM)。内核可能重叠，不能加总推算生成时间。"
                           "逐卡次数、均值与失败原因见 Case 详情或 kernels.csv。",
                           rows, ids + extra + [("vae_cpu","VAE 卸载"), ("operators","算子轮"),
@@ -891,8 +892,10 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
     </script></body></html>"""
 
 
-def export(root):
+def export(root, *, fast=False):
+    print(f"Loading {root}", flush=True)
     cases, numbers, records, warnings = load_run(root)
+    print(f"Summarizing {len(cases)} cases", flush=True)
     mapped = {c: summarize(root, c, numbers.get(c.label, "?"), records) for c in cases}
     rows = list(mapped.values())
     for row in rows:
@@ -901,7 +904,21 @@ def export(root):
     pairs = comparisons(cases, mapped)
     output = root / "report"
     output.mkdir(exist_ok=True)
-    kernels = {r["case"]: case_kernels(root, r) for r in rows if "compute" in r}
+    kernels = {}
+    if "compute" in rows[0]:
+        quick = output / "quick"
+        quick.mkdir(exist_ok=True)
+        write_report(root, quick, rows, pairs, warnings + ["快速报告未解析 GPU Trace。"], {})
+        print(f"Quick report ready: {quick / 'index.html'}", flush=True)
+        if fast:
+            return
+        for i, row in enumerate(rows, 1):
+            print(f"[{i}/{len(rows)}] Trace case {row['id']}", flush=True)
+            kernels[row["case"]] = case_kernels(root, row)
+    write_report(root, output, rows, pairs, warnings, kernels)
+
+
+def write_report(root, output, rows, pairs, warnings, kernels):
     page = render(root, rows, pairs, warnings, kernels)
     extra_tables = []
     if kernels:
@@ -941,7 +958,9 @@ def export(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="benchmark_5090, bench2, bench3, benchint8 or benchint8vae output directory")
+    parser.add_argument("--fast", action="store_true", help="INT8: only write report/quick, skipping Chrome traces")
     try:
-        export(parser.parse_args().root)
+        args = parser.parse_args()
+        export(args.root, fast=args.fast)
     except IO_ERRORS as exc:
         parser.error(str(exc))

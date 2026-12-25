@@ -43,6 +43,8 @@ summary.csv 和 fps.csv 记录原始指标。comparison.csv 只配对成功的 s
 
 在仓库根目录执行 `python report.py output/int8`，将路径换成包含 benchint8.json 的实验目录。已有结果可以直接生成报告，无需重跑。打开 `report/index.html`，从下拉框选择 Case 查看逐卡数据、模块、算子和通信。仅测速的实验没有模块和算子明细。
 
+使用 `python report.py output/int8 --fast` 可直接查看 `report/quick/index.html`，保留已有模块和算子汇总，跳过逐卡 Trace 解析。默认命令也会先生成快速报告，再打印每组每卡的解析进度。成功解析的结果保存在 `report/.trace-cache`，中断后重新运行可复用未变更文件的统计。
+
 `report/results.csv` 的 compute 列记录请求的计算范围。`report/comparisons.csv` 中筛选 comparison 以 W8A16 开头的行，查看 img_mlp 和 all_linear 相对同配置 none 的加速比和显存变化。失败或输入不匹配时保留状态并留空加速比。
 
 ## 实现和撤销

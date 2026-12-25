@@ -7,6 +7,7 @@ import bench2
 from benchint8 import ComputeCase
 from benchint8vae import VaeCase
 import report
+import quant_kernel_report
 
 
 def speed(case, fps=12, **values):
@@ -56,7 +57,7 @@ def test_reuse_summary():
     assert report.reuse_summary({}) == ""
 
 
-def test_quant_traces(tmp_path):
+def test_quant_traces(tmp_path, monkeypatch):
     (tmp_path / "benchint8vae.json").write_text('{"suite":"all","history":"recent","past_frames":18}')
     cases = list(VaeCase.matrix())
     bench2.write_csv(tmp_path / "summary.csv", [speed(c) for c in cases])
@@ -86,6 +87,22 @@ def test_quant_traces(tmp_path):
     assert sum(r["comparison"] == "PixelUMM BF16 → FP8" for r in pairs) == 2
     assert len(pairs) == 4 and sum(r["comparison"].startswith("W8A16") for r in pairs) == 2
     assert "_gemm128" in (tmp_path / "report/index.html").read_text(encoding="utf-8")
+    full = (tmp_path / "report/index.html").read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(report, "case_kernels", lambda *_: pytest.fail("unexpected trace read"))
+        report.export(tmp_path, fast=True)
+    assert (tmp_path / "report/index.html").read_bytes() == full
+    assert "快速报告" in (tmp_path / "report/quick/index.html").read_text(encoding="utf-8")
+    calls = []
+    original = quant_kernel_report.summarize_trace
+    def counted(path):
+        calls.append(path.name.split(".")[1])
+        return original(path)
+    monkeypatch.setattr(quant_kernel_report, "summarize_trace", counted)
+    trace(1, [("_gemm128", 1234), ("_quantize128", 42)])
+    report.export(tmp_path)
+    assert calls == ["rank1", "rank2"]
+    assert float(results(tmp_path, "kernels.csv")[-7]["gemm128_ms"]) == 1.234
 
 
 def test_partial_run(tmp_path):

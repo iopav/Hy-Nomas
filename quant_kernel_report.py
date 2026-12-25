@@ -1,8 +1,10 @@
 """Read GPU kernel events from BenchINT8 Chrome traces without loading PyTorch."""
 from collections import Counter
 import gzip
+import hashlib
 import json
 import math
+import os
 import re
 from statistics import mean
 import zlib
@@ -40,7 +42,9 @@ def events(path):
             try:
                 event, pos = decoder.raw_decode(data, pos)
             except json.JSONDecodeError:
-                chunk = stream.read(131072)
+                # Grow geometrically for large events instead of repeatedly
+                # decoding the same prefix once per 128 KiB.
+                chunk = stream.read(max(131072, len(data) - pos))
                 if not chunk or len(data) - pos > 64 * 1024**2:
                     raise ValueError("invalid or truncated trace event")
                 data, pos = data[pos:] + chunk, 0
@@ -80,6 +84,33 @@ def summarize_trace(path):
     return result
 
 
+def cached_trace(path, cache_dir, label):
+    stat = path.stat()
+    stamp = [1, stat.st_size, stat.st_mtime_ns, stat.st_ino]
+    key = hashlib.sha256(str(path).encode()).hexdigest()
+    cache = cache_dir / (key + ".json")
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        if saved["stamp"] == stamp and isinstance(saved["metrics"], dict):
+            print(f"{label} cached", flush=True)
+            return saved["metrics"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    print(f"{label} reading {stat.st_size / 2**20:.1f} MiB compressed", flush=True)
+    metrics = summarize_trace(path)
+    current = path.stat()
+    if stamp != [1, current.st_size, current.st_mtime_ns, current.st_ino]:
+        raise ValueError("Trace changed while reading")
+    try:
+        cache_dir.mkdir(exist_ok=True, parents=True)
+        tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(dict(stamp=stamp, metrics=metrics)), encoding="utf-8")
+        tmp.replace(cache)
+    except OSError as exc:
+        print(f"Cannot cache {label}: {exc}", flush=True)
+    return metrics
+
+
 def case_kernels(root, row):
     ranks = []
     for rank in range(row["sp"] * row["tp"]):
@@ -88,7 +119,8 @@ def case_kernels(root, row):
         item.update(rank=rank, status="无 Trace")
         if path.is_file():
             try:
-                item.update(summarize_trace(path))
+                item.update(cached_trace(path, root / "report" / ".trace-cache",
+                                         f"Case {row['id']} Rank {rank}"))
                 item["status"] = "ok"
             except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, zlib.error) as exc:
                 item["status"] = f"Trace 无效 ({exc})"

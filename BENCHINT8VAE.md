@@ -24,6 +24,7 @@ python wait8.py -- python benchint8vae.py --from-run output/int8 --output output
 ```bash
 nohup python -u wait8.py -- python benchint8vae.py --resume output/vae --suite all > vae.log 2>&1 &
 python report.py output/vae
+python report.py output/vae --fast  # 只生成 report/quick/index.html 和汇总 CSV，跳过逐卡 Trace
 ```
 
 ## 逐卡报告
