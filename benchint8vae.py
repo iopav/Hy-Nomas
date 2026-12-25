@@ -25,7 +25,7 @@ class VaeCase(ComputeCase):
 
     benchmark = "benchint8vae"
     suites = ("all", "offload", "bf16", "fp8", "deepgemm-check")
-    suite_help = ("all: BF16 vs native DeepGEMM FP8 x DiT Group128 off/on. "
+    suite_help = ("all: BF16 vs serialized FP8 x DiT Group128 off/on. "
                   "offload: repeat with VAE CPU offload on and off. deepgemm-check: one FP8 baseline.")
     vae_format: str = "bf16"
 
@@ -34,10 +34,10 @@ class VaeCase(ComputeCase):
         return super().label.replace("_compute-", f"_pixelumm-{self.vae_format}_compute-")
 
     @classmethod
-    def catalog(cls, tile=0):
+    def catalog(cls, tile=0, *, backend="deepgemm"):
         cases = {}
         for cpu, fmt, scope in itertools.product(
-                (True, False), ("bf16", "deepgemm-fp8"), ("none", "all_linear")):
+                (True, False), ("bf16", backend + "-fp8"), ("none", "all_linear")):
             case = cls(480, 832, tile, stream=False, text_cpu=True, dit_cpu="off",
                        vae_cpu=cpu, kv_precision="int8", compute=scope, vae_format=fmt)
             tags = ["offload"]
@@ -49,10 +49,10 @@ class VaeCase(ComputeCase):
         return cases
 
     @classmethod
-    def matrix(cls, suite="all", tile=0):
+    def matrix(cls, suite="all", tile=0, *, backend="deepgemm"):
         if suite not in cls.suites:
             raise ValueError("Unknown BenchINT8VAE suite")
-        return {c: tags for c, tags in cls.catalog(tile).items() if suite in tags}
+        return {c: tags for c, tags in cls.catalog(tile, backend=backend).items() if suite in tags}
 
     @staticmethod
     def prepare(args, cases):
@@ -71,7 +71,12 @@ class VaeCase(ComputeCase):
     def options(self, args):
         opts = super().options(args)
         if self.vae_format != "bf16":
-            opts["model.vae.deepgemm_fp8"] = True
+            if self.vae_format == "triton-fp8":
+                opts["model.vae.triton_fp8"] = True
+            elif self.vae_format == "deepgemm-fp8":
+                opts["model.vae.deepgemm_fp8"] = True
+            else:
+                raise ValueError(f"Unknown PixelUMM backend: {self.vae_format}")
             opts["model.vae.checkpoint"] = args.vae_fp8
         return opts
 

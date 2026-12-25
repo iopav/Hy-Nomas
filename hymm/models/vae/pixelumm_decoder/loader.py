@@ -20,6 +20,11 @@ def _install_inference_optimizations(module, config, logger) -> None:
 
     Order matters: FP8 and CuTe replace submodules / forwards and must precede compilation.
     """
+    if _get(config, "triton_fp8", False):
+        if getattr(module, "_prequantized_fp8_backend", None) != "triton":
+            raise ValueError("Serialized PixelUMM backend does not match triton_fp8")
+        logger.info(f"PixelUMM Triton FP8: {module._prequantized_fp8_layers} MLP/Q/O linears, "
+                    "FP32 scales, K/V stay BF16")
     if bool(_get(config, "deepgemm_fp8", False)):
         from .fp8 import enable_deepgemm_fp8, find_fp8_checkpoint
 
@@ -82,8 +87,9 @@ def maybe_load_pixelumm_decoder(args, *, device, logger):
     if getattr(config, "name", None) != "pixelumm":
         return None
 
-    if bool(_get(config, "deepgemm_fp8", False)) and bool(_get(config, "cutlass_fp8", False)):
-        raise ValueError("Select only one FP8 backend: model.vae.deepgemm_fp8 or model.vae.cutlass_fp8")
+    backends = [name for name in ("deepgemm", "cutlass", "triton") if _get(config, name + "_fp8", False)]
+    if len(backends) > 1:
+        raise ValueError("Select only one FP8 backend: deepgemm_fp8, cutlass_fp8 or triton_fp8")
 
     from hymm.distributed.parallel_states import get_model_parallel_info
 
@@ -96,8 +102,7 @@ def maybe_load_pixelumm_decoder(args, *, device, logger):
             str(_get(config, "vae_precision", "bf16"))
         ],
         device=device,
-        fp8_backend=("cutlass" if _get(config, "cutlass_fp8", False) else
-                     "deepgemm" if _get(config, "deepgemm_fp8", False) else None),
+        fp8_backend=backends[0] if backends else None,
         local_attention_tile_pixels=int(_get(config, "local_attention_tile_pixels", 128)),
         denoising_step_list=[float(v) for v in steps],
         num_steps=int(_get(config, "num_steps", 1)),

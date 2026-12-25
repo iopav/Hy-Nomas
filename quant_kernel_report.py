@@ -13,10 +13,14 @@ import zlib
 KERNELS = {
     "quantize128": "_quantize128",
     "gemm128": "_gemm128",
+    "vae_fp8_quantize": "_vae_fp8_quantize",
+    "vae_fp8_gemm": "_vae_fp8_gemm",
     "kv_quant": "_quantize_rows",
     "kv_dequant": "_dequantize_rows",
     "flex": "flex_attention",
 }
+LINEARS = (("dit128", "quantize128", "gemm128"), ("vae_fp8", "vae_fp8_quantize", "vae_fp8_gemm"))
+CACHE_VERSION = 2
 EVENTS = re.compile(r'"traceEvents"\s*:\s*\[')
 SEPARATOR = re.compile(r'[\s,]*')
 
@@ -54,6 +58,15 @@ def events(path):
             yield event
 
 
+def linear_metrics(result, prefix=""):
+    for group, quant, gemm in LINEARS:
+        q = result[prefix + quant + "_ms"]
+        total = q + result[prefix + gemm + "_ms"]
+        result[prefix + group + "_total_ms"] = total
+        if total:
+            result[quant + "_pct"] = 100 * q / total
+
+
 def summarize_trace(path):
     calls, elapsed = Counter(), Counter()
     seen = False
@@ -78,15 +91,13 @@ def summarize_trace(path):
         result[key + "_ms"] = elapsed[key] / 1000
         if calls[key]:
             result[key + "_avg_us"] = elapsed[key] / calls[key]
-    total = elapsed["quantize128"] + elapsed["gemm128"]
-    if total:
-        result["quantize128_pct"] = elapsed["quantize128"] * 100 / total
+    linear_metrics(result)
     return result
 
 
 def cached_trace(path, cache_dir, label):
     stat = path.stat()
-    stamp = [1, stat.st_size, stat.st_mtime_ns, stat.st_ino]
+    stamp = [CACHE_VERSION, stat.st_size, stat.st_mtime_ns, stat.st_ino]
     key = hashlib.sha256(str(path).encode()).hexdigest()
     cache = cache_dir / (key + ".json")
     try:
@@ -99,7 +110,7 @@ def cached_trace(path, cache_dir, label):
     print(f"{label} reading {stat.st_size / 2**20:.1f} MiB compressed", flush=True)
     metrics = summarize_trace(path)
     current = path.stat()
-    if stamp != [1, current.st_size, current.st_mtime_ns, current.st_ino]:
+    if stamp != [CACHE_VERSION, current.st_size, current.st_mtime_ns, current.st_ino]:
         raise ValueError("Trace changed while reading")
     try:
         cache_dir.mkdir(exist_ok=True, parents=True)
@@ -130,7 +141,10 @@ def case_kernels(root, row):
     if good:
         for key in KERNELS:
             row["mean_" + key + "_ms"] = mean(r[key + "_ms"] for r in good)
-        q, g = row["mean_quantize128_ms"], row["mean_gemm128_ms"]
-        if q + g:
-            row["quantize128_pct"] = 100 * q / (q + g)
+        linear_metrics(row, "mean_")
+        for group, quant, gemm in LINEARS:
+            row[group + "_ranks"] = sum(bool(r[quant + "_calls"] and r[gemm + "_calls"]) for r in good)
+            expected = row["compute"] != "none" if group == "dit128" else row["vae_format"] == "triton-fp8"
+            if expected and not row[group + "_ranks"]:
+                row["notes"] = (row.get("notes", "") + f" | {group} 未匹配到量化和 GEMM，请检查 Trace").strip(" |")
     return ranks

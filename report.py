@@ -119,7 +119,11 @@ def load_run(root):
     quant = compute or manifest.name == "bench3.json" or any("_w-" in label for label in observed)
     case_type = SequenceCase if seq else VaeCase if vae else ComputeCase if compute else QuantCase
     make_matrix = case_type.matrix if quant else bench2.matrix
-    all_cases = list(case_type.catalog(tile) if quant else make_matrix("all", tile))
+    backend_options = {}
+    if vae:
+        inferred = "triton" if any("_pixelumm-triton-fp8_" in label for label in observed) else "deepgemm"
+        backend_options["backend"] = settings.get("fp8_backend", inferred)
+    all_cases = list(case_type.catalog(tile, **backend_options) if quant else make_matrix("all", tile))
     numbers = {c.label: i for i, c in enumerate(all_cases, 1)}
     cases = {}
     if settings:
@@ -131,13 +135,13 @@ def load_run(root):
             cases[c.label] = c
         else:
             suite = settings.get("suite", "quant" if quant and not compute else "all")
-            cases = {c.label: c for c in make_matrix(suite, tile)}
+            cases = {c.label: c for c in make_matrix(suite, tile, **backend_options)}
     else:
         warnings.append("无有效实验清单，仅列出已发现的配置，无法确定原计划范围。")
     for label in sorted(observed - cases.keys()):
         if quant:
             match = re.search(r"_tile(\d+)_w-", label)
-            known = {c.label: c for c in case_type.catalog(int(match[1]))} if match else {}
+            known = {c.label: c for c in case_type.catalog(int(match[1]), **backend_options)} if match else {}
             if label in known:
                 cases[label] = known[label]
             else:
@@ -722,7 +726,9 @@ def case_detail(root, row, pairs, kernels=None):
     if kernels:
         html += table("逐卡量化与注意力内核", "仅计 operators Trace 中匹配名称的 GPU 内核。0 表示有 GPU 记录但未匹配，"
                       "空值表示缺失或无法计算。Flex 按名称匹配，可同时包含 DiT 和 VAE。失败轮次仅供诊断。",
-                      kernels, [("rank","Rank"), ("status","Trace"), ("quantize128_pct","激活量化 %")] +
+                      kernels, [("rank","Rank"), ("status","Trace"), ("dit128_total_ms","DiT 128 合计 ms"),
+                                ("quantize128_pct","DiT 量化 %"), ("vae_fp8_total_ms","VAE Triton FP8 合计 ms"),
+                                ("vae_fp8_quantize_pct","VAE 量化 %")] +
                       [(key + suffix, label + unit) for key, label in KERNELS.items()
                        for suffix, unit in (("_calls"," 次数"), ("_ms"," 累计 ms"), ("_avg_us"," 平均 μs"))])
     reused = [dict(phase=p, source=row[p+"_reused_from"]) for p in PHASES if row.get(p+"_reused_from")]
@@ -900,12 +906,18 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
                 title = "BenchSeq · 配置和逐卡审计"
                 extra.extend([("attention", "注意力"), ("storage_verified_ranks", "KV 格式确认卡数")])
             if kernels:
-                page += table("Group 128 与 PixelUMM 内核耗时", "单位为 ms，按有效 Trace 卡数取每卡累计耗时的平均值。"
-                          "激活量化占比 = 量化 / (量化 + GEMM)。内核可能重叠，不能加总推算生成时间。"
-                          "逐卡次数、均值与失败原因见 Case 详情或 kernels.csv。",
-                          rows, ids + extra + [("vae_cpu","VAE 卸载"), ("operators","算子轮"),
-                          ("trace_ranks","有效卡数"), ("generated_fps","FPS"), ("quantize128_pct","激活量化 %")] +
-                          [("mean_" + key + "_ms", name) for key, name in KERNELS.items()])
+                page += table("DiT Group128 与 VAE Triton FP8 内核耗时",
+                              "单位为 ms，按有效 Trace 卡数取每卡累计时间的平均值。合计仅含激活量化和 GEMM。"
+                              "命中卡数要求两种内核均出现。0 表示未匹配，空白表示无数据。"
+                              "VAE 列只匹配 Triton FP8，不含 DeepGEMM 或 BF16。逐卡详情见 kernels.csv。",
+                              rows, ids + [("compute","DiT"), ("vae_format","VAE"), ("operators","算子轮"),
+                              ("trace_ranks","有效卡数"), ("dit128_ranks","DiT 命中卡"),
+                              ("mean_quantize128_ms","DiT 量化"), ("mean_gemm128_ms","DiT GEMM"),
+                              ("mean_dit128_total_ms","DiT 合计"), ("quantize128_pct","DiT 量化 %"),
+                              ("vae_fp8_ranks","VAE 命中卡"), ("mean_vae_fp8_quantize_ms","VAE 量化"),
+                              ("mean_vae_fp8_gemm_ms","VAE GEMM"), ("mean_vae_fp8_total_ms","VAE 合计"),
+                              ("vae_fp8_quantize_pct","VAE 量化 %"), ("mean_kv_quant_ms","KV 量化"),
+                              ("mean_kv_dequant_ms","KV 反量化"), ("mean_flex_ms","Flex")])
         else:
             title = "Bench3 · 量化与并行实验"
             hint = ("精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"

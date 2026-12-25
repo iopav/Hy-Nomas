@@ -44,6 +44,8 @@ def _linear_fake(x, weight, scale):
 
 
 class FP8Linear(nn.Module):
+    linear_op = staticmethod(_linear)
+
     def __init__(self, linear, quantized=None):
         super().__init__()
         import deep_gemm
@@ -92,7 +94,7 @@ class FP8Linear(nn.Module):
             if torch.get_autocast_dtype("cuda") != torch.bfloat16:
                 raise TypeError("PixelUMM FP8 requires BF16 CUDA autocast")
             x = x.to(torch.bfloat16)
-        output = _linear(x.reshape(-1, x.shape[-1]).contiguous(), self.fp8_weight, self.fp8_scale)
+        output = self.linear_op(x.reshape(-1, x.shape[-1]).contiguous(), self.fp8_weight, self.fp8_scale)
         return output.reshape(*x.shape[:-1], self.fp8_weight.shape[0])
 
 

@@ -186,6 +186,7 @@ class BasePipeline(nn.Module):
         # Only legacy BF16-to-FP8 conversion needs CUDA initialization.
         from hymm.models.vae.pixelumm_decoder.prequantized import is_prequantized_pixelumm
         fp8_enabled = (getattr(args.vae, "cutlass_fp8", False)
+                       or getattr(args.vae, "triton_fp8", False)
                        or getattr(args.vae, "deepgemm_fp8", False))
         pixelumm_load_on_cpu = pixelumm_offload and (
             not fp8_enabled or is_prequantized_pixelumm(args.vae.checkpoint)

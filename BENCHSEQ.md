@@ -1,6 +1,15 @@
 # BenchSeq 长短输入对照
 
-沿用 480×832、SegAR、SP8/TP1、整段解码和同一份 INT8 DiT 权重。PixelUMM 使用原生 DeepGEMM FP8 单文件，文本、DiT 阶段卸载、DiT 解码卸载和 VAE 卸载全部关闭。历史用 recent，预算为 18 个 latent 帧对应的 Token 容量。实际保留量还受历史文本占用影响。
+沿用 480×832、SegAR、SP8/TP1、整段解码和同一份 INT8 DiT 权重。新实验使用 Triton FP8 读取原有 PixelUMM FP8 单文件，文本、DiT 阶段卸载、DiT 解码卸载和 VAE 卸载全部关闭。历史用 recent，预算为 18 个 latent 帧对应的 Token 容量。实际保留量还受历史文本占用影响。
+
+已有 DeepGEMM 目录时切换后端要新建输出目录，旧目录续跑仍使用旧后端。需要主动选择旧后端可加 `--fp8-backend deepgemm`。以下命令直接跑完 16 组并生成完整报告。
+
+```bash
+python wait8.py -- python benchseq.py --from-run output/vae --short /data/short.json --long /data/long.json --output output/seq_triton
+python report.py output/seq_triton
+```
+
+完整 HTML 的“DiT Group128 与 VAE Triton FP8 内核耗时”表列出两者的量化时间、矩阵乘法时间、合计和量化占比。按 Case 查看各卡调用次数、累计毫秒和单次平均微秒。快速报告跳过这些数据。列名和计时口径见 [逐卡报告](BENCHINT8VAE.md#逐卡报告)。
 
 ## 启动
 

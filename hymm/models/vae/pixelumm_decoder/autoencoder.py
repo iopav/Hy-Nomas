@@ -220,8 +220,10 @@ class PixelUMMDCAELatentDecoder(nn.Module):
         with safe_open(str(checkpoint), framework="pt", device=load_device) as handle:
             metadata = handle.metadata() or {}
             prequantized = metadata.get("format") == "pixelumm_fp8_bf16_single_v1"
-            if prequantized and (fp8_backend not in ("cutlass", "deepgemm") or dtype != torch.bfloat16):
-                raise ValueError("Prequantized PixelUMM requires cutlass_fp8=true or deepgemm_fp8=true and BF16 compute")
+            if prequantized and (fp8_backend not in ("cutlass", "deepgemm", "triton") or dtype != torch.bfloat16):
+                raise ValueError("Serialized PixelUMM requires one FP8 backend and BF16 compute")
+            if fp8_backend == "triton" and not prequantized:
+                raise ValueError("Triton FP8 requires a serialized pixelumm_fp8_bf16_single_v1 checkpoint")
             for key in handle.keys():
                 if key.startswith("decoder."):
                     tensor = handle.get_tensor(key)

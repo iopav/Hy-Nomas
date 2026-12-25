@@ -143,6 +143,7 @@ model:
     # Optional DCAE-V checkpoint for image references when PixelUMM decodes.
     encoder_checkpoint: null
     vae_precision: bf16
+    triton_fp8: false  # Serialized PixelUMM E4M3 weights with FP32 block scales.
     vae_tiling: false
     vae_encode_tile_size: -1
     cpu_offload: false

@@ -29,6 +29,8 @@ def install_serialized_fp8(decoder, state, metadata, backend):
         from .cutlass_fp8 import CutlassFP8Linear as linear_class
     elif backend == "deepgemm":
         from .fp8 import FP8Linear as linear_class
+    elif backend == "triton":
+        from .triton_fp8 import TritonFP8Linear as linear_class
     else:
         raise ValueError("Unsupported serialized PixelUMM FP8 backend: " + str(backend))
 

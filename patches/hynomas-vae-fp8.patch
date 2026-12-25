@@ -1,0 +1,573 @@
+diff --git a/BENCHINT8VAE.md b/BENCHINT8VAE.md
+index c94d1194f3bf92ae33c5581d9affba77aed6140f..4e91a708dd8481dd9c6f5afde66a9dccf38965db 100644
+--- a/BENCHINT8VAE.md
++++ b/BENCHINT8VAE.md
+@@ -1,30 +1,31 @@
+ # BenchINT8VAE
+ 
+-固定 480×832、整段解码、SP8/TP1、INT8 DiT 权重、INT8 KV、文本卸载开启、DiT 两种卸载关闭、VAE 卸载开启。四组只切换 PixelUMM 精度与 DiT Group 128 算子。VAE 只使用项目原生 BF16 或 DeepGEMM FP8。FP8 失败不切换后端。
++固定 480×832、整段解码、SP8/TP1、INT8 DiT 权重、INT8 KV、文本卸载开启、DiT 两种卸载关闭、VAE 卸载开启。四组只切换 PixelUMM 精度与 DiT Group 128 算子。新实验默认使用 Triton FP8，失败不自动回退。可用 `--fp8-backend deepgemm` 选择旧后端。
+ 
+ | Case | VAE | DiT Group 128 |
+ |---|---|---|
+ | 1 | BF16 | 关，none |
+ | 2 | BF16 | 开，all_linear |
+-| 3 | 原生 FP8 | 关，none |
+-| 4 | 原生 FP8 | 开，all_linear |
++| 3 | Triton FP8 | 关，none |
++| 4 | Triton FP8 | 开，all_linear |
+ 
+ 用 1→2 和 3→4 看 DiT 算子的影响，用 1→3 和 2→4 看 VAE 量化的影响。none 仍使用 INT8 权重和 BF16 线性层计算。all_linear 启用 DiT 已量化线性层的 W8A8 计算。额外指定 --suite offload 时会再跑 VAE 卸载关闭的相同四组，编号 5–8。
+ 
+ ## 运行
+ 
+-从已有目录继承输入、种子、BF16 解码器和 INT8 DiT 路径，另传同版本官方 PixelUMM FP8 单文件。预量化文件绕过启动时的 SM90 转换检查，是否能执行 FP8 乘法取决于服务器的 DeepGEMM。先用第三组测速验证，失败时查看该组 speed/run.log。
++从已有目录继承输入、种子、BF16 解码器和 INT8 DiT 路径，另传同版本官方 PixelUMM FP8 单文件。下面两条启动命令任选一条。第一条从旧 VAE 实验读取已保存的路径。第二条从普通 INT8 实验启动，需要提供 FP8 权重文件。
+ 
+ ```bash
+-python wait8.py -- python benchint8vae.py --from-run output/int8 --output output/vae --vae-fp8 /data/pixelumm.safetensors-fp8 --suite deepgemm-check --speed-only
++python wait8.py -- python benchint8vae.py --from-run output/vae --output output/vae_triton
++python wait8.py -- python benchint8vae.py --from-run output/int8 --output output/vae_triton --vae-fp8 /data/pixelumm.safetensors-fp8
+ ```
+ 
+-成功后扩展至四组，复用已完成的测速。后续可直接 --resume output/vae。每组默认采集 speed、modules、operators。若已验证支持，可在首次命令中去掉 --suite deepgemm-check --speed-only 直接跑四组。
++默认一次启动四组，每组采集 speed、modules、operators。旧实验使用 `--resume` 会保留 DeepGEMM，切换后端请用新目录。`--suite deepgemm-check` 专门测试旧后端。只看 Triton 第三组可用 `--case 3`。
+ 
+ ```bash
+-nohup python -u wait8.py -- python benchint8vae.py --resume output/vae --suite all > vae.log 2>&1 &
+-python report.py output/vae
+-python report.py output/vae --fast  # 只生成 report/quick/index.html 和汇总 CSV，跳过逐卡 Trace
++python wait8.py -- python benchint8vae.py --resume output/vae_triton
++python report.py output/vae_triton
++python report.py output/vae_triton --fast  # 跳过 Trace，不含内核耗时
+ ```
+ 
+ ## 逐卡报告
+@@ -34,7 +35,12 @@ python report.py output/vae --fast  # 只生成 report/quick/index.html 和汇
+ | Trace 名称 | 统计内容 |
+ |---|---|
+ | _quantize128、_gemm128 | DiT 激活量化与 INT8 矩阵乘法 |
++| _vae_fp8_quantize、_vae_fp8_gemm | PixelUMM 激活量化与 Triton FP8 矩阵乘法 |
+ | _quantize_rows、_dequantize_rows | KV 写入量化和读取反量化 |
+ | flex_attention 或 flex_attn | 名称匹配的 Flex 内核，可能包含 DiT 和 VAE，编译改名可能漏计 |
+ 
+ quantize128_pct 是激活量化累计耗时除以它和 _gemm128 累计耗时之和，分母为 0 时留空。总览按有效卡的累计时间求比。GPU 内核会重叠，累计时间不能直接换算为推理延迟。切换 FP8 的速度和显存差异看 comparisons.csv 中的“PixelUMM BF16 → FP8”。
++
++`results.csv` 的 `mean_dit128_total_ms` 和 `mean_vae_fp8_total_ms` 分别是两类线性层的每卡平均量化加 GEMM 时间，`vae_fp8_quantize_pct` 是 VAE 的量化占比。先核对 `trace_ranks`、`dit128_ranks` 和 `vae_fp8_ranks`。后两列统计同时命中对应量化和 GEMM 的卡数。窗口并行时部分卡可能未分到解码窗口。旧缓存升级后首次生成完整报告会重新解析 Trace。
++
++Triton 实现参照 [vLLM v0.15.1 的分块浮点矩阵乘法](https://docs.vllm.ai/en/v0.15.1/api/vllm/model_executor/layers/quantization/utils/fp8_utils/)，仅适配本项目的 E4M3 权重与 FP32 缩放系数。权重每 128×128 元素共享一个系数，激活每行每 128 元素共享一个系数。仅替换 MLP 和 Q/O 五个投影，K/V 保持 BF16。需要能编译目标 GPU FP8 指令的 Triton，无需安装 vLLM 或升级 DeepGEMM。
+diff --git a/BENCHSEQ.md b/BENCHSEQ.md
+index 1b05dbe3bdc9d592668b0ca0b2ee666d73fdad41..f086c3300c3166ccaf7d8ec06b95d171956d2429 100644
+--- a/BENCHSEQ.md
++++ b/BENCHSEQ.md
+@@ -1,6 +1,15 @@
+ # BenchSeq 长短输入对照
+ 
+-沿用 480×832、SegAR、SP8/TP1、整段解码和同一份 INT8 DiT 权重。PixelUMM 使用原生 DeepGEMM FP8 单文件，文本、DiT 阶段卸载、DiT 解码卸载和 VAE 卸载全部关闭。历史用 recent，预算为 18 个 latent 帧对应的 Token 容量。实际保留量还受历史文本占用影响。
++沿用 480×832、SegAR、SP8/TP1、整段解码和同一份 INT8 DiT 权重。新实验使用 Triton FP8 读取原有 PixelUMM FP8 单文件，文本、DiT 阶段卸载、DiT 解码卸载和 VAE 卸载全部关闭。历史用 recent，预算为 18 个 latent 帧对应的 Token 容量。实际保留量还受历史文本占用影响。
++
++已有 DeepGEMM 目录时切换后端要新建输出目录，旧目录续跑仍使用旧后端。需要主动选择旧后端可加 `--fp8-backend deepgemm`。以下命令直接跑完 16 组并生成完整报告。
++
++```bash
++python wait8.py -- python benchseq.py --from-run output/vae --short /data/short.json --long /data/long.json --output output/seq_triton
++python report.py output/seq_triton
++```
++
++完整 HTML 的“DiT Group128 与 VAE Triton FP8 内核耗时”表列出两者的量化时间、矩阵乘法时间、合计和量化占比。按 Case 查看各卡调用次数、累计毫秒和单次平均微秒。快速报告跳过这些数据。列名和计时口径见 [逐卡报告](BENCHINT8VAE.md#逐卡报告)。
+ 
+ ## 启动
+ 
+diff --git a/bench3.py b/bench3.py
+index 3b5b2886e113a24514857b3e7dfa4ed993be29e1..cf9ffb10646438eb7c84d84c4131c4a0254d0c2f 100644
+--- a/bench3.py
++++ b/bench3.py
+@@ -159,7 +159,7 @@ def command(case, phase, path, args):
+         "inference.save_path": path, "inference.seed": args.seed,
+     }
+     options.update(case.options(args))
+-    protected = set(options) | {"parallelism.sp_size", "parallelism.tp_size", "experiment"}
++    protected = set(options) | {"parallelism.sp_size", "parallelism.tp_size", "experiment", "model.vae.triton_fp8"}
+     overrides = []
+     for item in args.overrides:
+         key, sep, _ = item.partition("=")
+@@ -192,7 +192,7 @@ def reuse_inputs(args):
+         if not src:
+             raise ValueError("No command.json under --from-run")
+     argv = json.loads(src.read_text(encoding="utf-8"))["argv"]
+-    if "model.vae.deepgemm_fp8=true" in argv:
++    if any(a in argv for a in ("model.vae.deepgemm_fp8=true", "model.vae.triton_fp8=true")):
+         if args.benchmark in FP8_GRIDS:
+             args.vae_fp8 = args.vae_fp8 or next((a.split("=", 1)[1] for a in argv
+                                                if a.startswith("model.vae.checkpoint=")), None)
+@@ -327,6 +327,11 @@ def restore(args):
+     if args.benchmark in FP8_GRIDS and not (root / f"{args.benchmark}.json").exists():
+         raise ValueError("Use --from-run OLD_DIR --output NEW_DIR for the first run of this benchmark")
+     saved = json.loads((root / f"{args.benchmark}.json").read_text(encoding="utf-8"))
++    if args.benchmark in FP8_GRIDS:
++        backend = saved.get("fp8_backend", "deepgemm")
++        if args.fp8_backend and args.fp8_backend != backend:
++            raise ValueError("Cannot change FP8 backend on resume. Use --from-run OLD --output NEW.")
++        args.fp8_backend = backend
+     if args.benchmark in FP8_GRIDS and saved.get("vae_fp8"):
+         if args.vae_fp8 and args.vae_fp8 != saved["vae_fp8"]:
+             raise ValueError("Cannot change --vae-fp8 during resume")
+@@ -370,6 +375,8 @@ def main(argv=None, *, case_type=QuantCase):
+     else:
+         if case_type.benchmark in FP8_GRIDS:
+             parser.add_argument("--vae-fp8", help="serialized PixelUMM FP8 file")
++            parser.add_argument("--fp8-backend", choices=("triton", "deepgemm"),
++                                help="default triton for new runs, preserve saved backend on resume")
+         if case_type.benchmark == "benchseq":
+             parser.add_argument("--short", "--short-prompt", dest="short_prompt", help="short prompt or input file")
+             parser.add_argument("--long", "--long-prompt", dest="long_prompt", help="long prompt or input file")
+@@ -412,9 +419,18 @@ def main(argv=None, *, case_type=QuantCase):
+         print(f"History: recent, past_frames={args.past_frames}")
+         if args.suite not in case_type.suites:
+             parser.error(f"Invalid suite for {args.benchmark}: {args.suite}")
+-        cases = case_type.matrix(args.suite, tile=args.tile)
++        backend_options = {}
++        if args.benchmark in FP8_GRIDS:
++            if args.suite == "deepgemm-check":
++                if args.fp8_backend == "triton":
++                    parser.error("Use --case 3 for a single Triton FP8 run")
++                args.fp8_backend = "deepgemm"
++            args.fp8_backend = args.fp8_backend or "triton"
++            backend_options["backend"] = args.fp8_backend
++            print(f"PixelUMM FP8 backend: {args.fp8_backend}")
++        cases = case_type.matrix(args.suite, tile=args.tile, **backend_options)
+         if args.case is not None:
+-            full = list(case_type.catalog(args.tile))
++            full = list(case_type.catalog(args.tile, **backend_options))
+             if not 1 <= args.case <= len(full) or full[args.case - 1] not in cases:
+                 valid = [i for i, c in enumerate(full, 1) if c in cases]
+                 parser.error(f"Valid --case IDs for {args.suite}: {valid}")
+@@ -511,7 +527,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
+     if not args.dry_run and not manifest.exists():
+         saved = {k: vars(args)[k] for k in SAVED_KEYS}
+         if args.benchmark in FP8_GRIDS:
+-            saved["vae_fp8"] = args.vae_fp8
++            saved.update(vae_fp8=args.vae_fp8, fp8_backend=args.fp8_backend)
+         if args.benchmark == "benchseq":
+             saved.update(short_prompt=args.short_prompt, long_prompt=args.long_prompt)
+         manifest.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+diff --git a/benchint8vae.py b/benchint8vae.py
+index 1da9bc75bb1c9a36ccda1023446823173b809225..42be41b2b3f691d20c351df65c472a962629c488 100644
+--- a/benchint8vae.py
++++ b/benchint8vae.py
+@@ -25,7 +25,7 @@ class VaeCase(ComputeCase):
+ 
+     benchmark = "benchint8vae"
+     suites = ("all", "offload", "bf16", "fp8", "deepgemm-check")
+-    suite_help = ("all: BF16 vs native DeepGEMM FP8 x DiT Group128 off/on. "
++    suite_help = ("all: BF16 vs serialized FP8 x DiT Group128 off/on. "
+                   "offload: repeat with VAE CPU offload on and off. deepgemm-check: one FP8 baseline.")
+     vae_format: str = "bf16"
+ 
+@@ -34,10 +34,10 @@ class VaeCase(ComputeCase):
+         return super().label.replace("_compute-", f"_pixelumm-{self.vae_format}_compute-")
+ 
+     @classmethod
+-    def catalog(cls, tile=0):
++    def catalog(cls, tile=0, *, backend="deepgemm"):
+         cases = {}
+         for cpu, fmt, scope in itertools.product(
+-                (True, False), ("bf16", "deepgemm-fp8"), ("none", "all_linear")):
++                (True, False), ("bf16", backend + "-fp8"), ("none", "all_linear")):
+             case = cls(480, 832, tile, stream=False, text_cpu=True, dit_cpu="off",
+                        vae_cpu=cpu, kv_precision="int8", compute=scope, vae_format=fmt)
+             tags = ["offload"]
+@@ -49,10 +49,10 @@ class VaeCase(ComputeCase):
+         return cases
+ 
+     @classmethod
+-    def matrix(cls, suite="all", tile=0):
++    def matrix(cls, suite="all", tile=0, *, backend="deepgemm"):
+         if suite not in cls.suites:
+             raise ValueError("Unknown BenchINT8VAE suite")
+-        return {c: tags for c, tags in cls.catalog(tile).items() if suite in tags}
++        return {c: tags for c, tags in cls.catalog(tile, backend=backend).items() if suite in tags}
+ 
+     @staticmethod
+     def prepare(args, cases):
+@@ -71,7 +71,12 @@ class VaeCase(ComputeCase):
+     def options(self, args):
+         opts = super().options(args)
+         if self.vae_format != "bf16":
+-            opts["model.vae.deepgemm_fp8"] = True
++            if self.vae_format == "triton-fp8":
++                opts["model.vae.triton_fp8"] = True
++            elif self.vae_format == "deepgemm-fp8":
++                opts["model.vae.deepgemm_fp8"] = True
++            else:
++                raise ValueError(f"Unknown PixelUMM backend: {self.vae_format}")
+             opts["model.vae.checkpoint"] = args.vae_fp8
+         return opts
+ 
+diff --git a/benchseq.py b/benchseq.py
+index 93d7f7a86f763e7625d0e7a9bff80993cfeec697..3ece40353f362000369fc12f2a49dce3eb46f28e 100644
+--- a/benchseq.py
++++ b/benchseq.py
+@@ -25,10 +25,11 @@ class SequenceCase(VaeCase):
+         return super().label + f"_seq-{self.sequence}_" + ("sparse" if self.sparse else "dense")
+ 
+     @classmethod
+-    def catalog(cls, tile=0):
++    def catalog(cls, tile=0, *, backend="deepgemm"):
+         return {
+             cls(480, 832, tile, text_cpu=False, dit_cpu="off", vae_cpu=False,
+-                sequence=seq, compute=scope, kv_precision=kv, sparse=sparse): ["all"]
++                sequence=seq, compute=scope, kv_precision=kv, sparse=sparse,
++                vae_format=backend + "-fp8"): ["all"]
+             for seq, sparse, kv, scope in itertools.product(
+                 ("short", "long"), (False, True), ("bf16", "int8"), ("none", "all_linear"))
+         }
+diff --git a/configs/config.yaml b/configs/config.yaml
+index e8ad2e300198e0d0754e72b827b7f6d929bb4cd3..e381e60fa26349f8cb7ba0e85b5744d04a25d449 100755
+--- a/configs/config.yaml
++++ b/configs/config.yaml
+@@ -143,6 +143,7 @@ model:
+     # Optional DCAE-V checkpoint for image references when PixelUMM decodes.
+     encoder_checkpoint: null
+     vae_precision: bf16
++    triton_fp8: false  # Serialized PixelUMM E4M3 weights with FP32 block scales.
+     vae_tiling: false
+     vae_encode_tile_size: -1
+     cpu_offload: false
+diff --git a/hymm/models/vae/pixelumm_decoder/autoencoder.py b/hymm/models/vae/pixelumm_decoder/autoencoder.py
+index de1eec5dfdb6877252d63780a42287d866542916..f51a9458742185377ea68e2f3683dc5e27410e66 100644
+--- a/hymm/models/vae/pixelumm_decoder/autoencoder.py
++++ b/hymm/models/vae/pixelumm_decoder/autoencoder.py
+@@ -220,8 +220,10 @@ class PixelUMMDCAELatentDecoder(nn.Module):
+         with safe_open(str(checkpoint), framework="pt", device=load_device) as handle:
+             metadata = handle.metadata() or {}
+             prequantized = metadata.get("format") == "pixelumm_fp8_bf16_single_v1"
+-            if prequantized and (fp8_backend not in ("cutlass", "deepgemm") or dtype != torch.bfloat16):
+-                raise ValueError("Prequantized PixelUMM requires cutlass_fp8=true or deepgemm_fp8=true and BF16 compute")
++            if prequantized and (fp8_backend not in ("cutlass", "deepgemm", "triton") or dtype != torch.bfloat16):
++                raise ValueError("Serialized PixelUMM requires one FP8 backend and BF16 compute")
++            if fp8_backend == "triton" and not prequantized:
++                raise ValueError("Triton FP8 requires a serialized pixelumm_fp8_bf16_single_v1 checkpoint")
+             for key in handle.keys():
+                 if key.startswith("decoder."):
+                     tensor = handle.get_tensor(key)
+diff --git a/hymm/models/vae/pixelumm_decoder/fp8.py b/hymm/models/vae/pixelumm_decoder/fp8.py
+index a5b7cbf9c0469521e46afb4d225d0306ef2e601c..94dff3fd7cb55c6ee324075aae250b57df7f0278 100644
+--- a/hymm/models/vae/pixelumm_decoder/fp8.py
++++ b/hymm/models/vae/pixelumm_decoder/fp8.py
+@@ -44,6 +44,8 @@ def _linear_fake(x, weight, scale):
+ 
+ 
+ class FP8Linear(nn.Module):
++    linear_op = staticmethod(_linear)
++
+     def __init__(self, linear, quantized=None):
+         super().__init__()
+         import deep_gemm
+@@ -92,7 +94,7 @@ class FP8Linear(nn.Module):
+             if torch.get_autocast_dtype("cuda") != torch.bfloat16:
+                 raise TypeError("PixelUMM FP8 requires BF16 CUDA autocast")
+             x = x.to(torch.bfloat16)
+-        output = _linear(x.reshape(-1, x.shape[-1]).contiguous(), self.fp8_weight, self.fp8_scale)
++        output = self.linear_op(x.reshape(-1, x.shape[-1]).contiguous(), self.fp8_weight, self.fp8_scale)
+         return output.reshape(*x.shape[:-1], self.fp8_weight.shape[0])
+ 
+ 
+diff --git a/hymm/models/vae/pixelumm_decoder/loader.py b/hymm/models/vae/pixelumm_decoder/loader.py
+index 101eac53e5c967757ea0b44580dd72b9f920da99..32c7a8c89531958b9c435a1d252c6a0a36097d6e 100644
+--- a/hymm/models/vae/pixelumm_decoder/loader.py
++++ b/hymm/models/vae/pixelumm_decoder/loader.py
+@@ -20,6 +20,11 @@ def _install_inference_optimizations(module, config, logger) -> None:
+ 
+     Order matters: FP8 and CuTe replace submodules / forwards and must precede compilation.
+     """
++    if _get(config, "triton_fp8", False):
++        if getattr(module, "_prequantized_fp8_backend", None) != "triton":
++            raise ValueError("Serialized PixelUMM backend does not match triton_fp8")
++        logger.info(f"PixelUMM Triton FP8: {module._prequantized_fp8_layers} MLP/Q/O linears, "
++                    "FP32 scales, K/V stay BF16")
+     if bool(_get(config, "deepgemm_fp8", False)):
+         from .fp8 import enable_deepgemm_fp8, find_fp8_checkpoint
+ 
+@@ -82,8 +87,9 @@ def maybe_load_pixelumm_decoder(args, *, device, logger):
+     if getattr(config, "name", None) != "pixelumm":
+         return None
+ 
+-    if bool(_get(config, "deepgemm_fp8", False)) and bool(_get(config, "cutlass_fp8", False)):
+-        raise ValueError("Select only one FP8 backend: model.vae.deepgemm_fp8 or model.vae.cutlass_fp8")
++    backends = [name for name in ("deepgemm", "cutlass", "triton") if _get(config, name + "_fp8", False)]
++    if len(backends) > 1:
++        raise ValueError("Select only one FP8 backend: deepgemm_fp8, cutlass_fp8 or triton_fp8")
+ 
+     from hymm.distributed.parallel_states import get_model_parallel_info
+ 
+@@ -96,8 +102,7 @@ def maybe_load_pixelumm_decoder(args, *, device, logger):
+             str(_get(config, "vae_precision", "bf16"))
+         ],
+         device=device,
+-        fp8_backend=("cutlass" if _get(config, "cutlass_fp8", False) else
+-                     "deepgemm" if _get(config, "deepgemm_fp8", False) else None),
++        fp8_backend=backends[0] if backends else None,
+         local_attention_tile_pixels=int(_get(config, "local_attention_tile_pixels", 128)),
+         denoising_step_list=[float(v) for v in steps],
+         num_steps=int(_get(config, "num_steps", 1)),
+diff --git a/hymm/models/vae/pixelumm_decoder/prequantized.py b/hymm/models/vae/pixelumm_decoder/prequantized.py
+index 9c6d3f73bf5906874cc8cd779be1274d3a135fd4..48f5dec01d4f5233b114e7a8ba19b430530fef73 100644
+--- a/hymm/models/vae/pixelumm_decoder/prequantized.py
++++ b/hymm/models/vae/pixelumm_decoder/prequantized.py
+@@ -29,6 +29,8 @@ def install_serialized_fp8(decoder, state, metadata, backend):
+         from .cutlass_fp8 import CutlassFP8Linear as linear_class
+     elif backend == "deepgemm":
+         from .fp8 import FP8Linear as linear_class
++    elif backend == "triton":
++        from .triton_fp8 import TritonFP8Linear as linear_class
+     else:
+         raise ValueError("Unsupported serialized PixelUMM FP8 backend: " + str(backend))
+ 
+diff --git a/hymm/models/vae/pixelumm_decoder/triton_fp8.py b/hymm/models/vae/pixelumm_decoder/triton_fp8.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c684f7f281a9aa00449cd4dc574f0f625dd939e
+--- /dev/null
++++ b/hymm/models/vae/pixelumm_decoder/triton_fp8.py
+@@ -0,0 +1,85 @@
++"""PixelUMM specialization of vLLM's w8a8_triton_block_scaled_mm algorithm.
++
++Reference: vLLM v0.15.1 (Apache-2.0), vllm/model_executor/layers/quantization/
++utils/fp8_utils.py. Fixed 128x128 contiguous weights, no vLLM runtime, no
++UE8M0 conversion. Activations use one FP32 scale per row per 128 columns.
++"""
++import torch
++import triton
++import triton.language as tl
++
++from .fp8 import FP8Linear
++
++
++@triton.jit
++def _vae_fp8_quantize(X, Q, S):
++    group = tl.program_id(0).to(tl.int64)
++    offsets = group * 128 + tl.arange(0, 128)
++    values = tl.load(X + offsets).to(tl.float32)
++    peak = tl.maximum(tl.max(tl.abs(values), axis=0), 1e-4)
++    scale = peak / 448.0
++    tl.store(Q + offsets, tl.clamp(values / scale, -448.0, 448.0).to(tl.float8e4nv))
++    tl.store(S + group, scale)
++
++
++@triton.jit
++def _vae_fp8_gemm(Q, W, XS, WS, Y, M, N: tl.constexpr, K: tl.constexpr,
++                  BM: tl.constexpr, BN: tl.constexpr):
++    # Group nearby row tiles for reuse of the same weight tile in L2.
++    pid = tl.program_id(0)
++    width = N // BN
++    start = (pid // (8 * width)) * 8
++    height = tl.minimum(8, tl.cdiv(M, BM) - start)
++    local = pid % (8 * width)
++    rows = (start + local % height).to(tl.int64) * BM + tl.arange(0, BM)
++    block_n = local // height
++    cols = block_n * BN + tl.arange(0, BN)
++    groups = K // 128
++    acc = tl.full((BM, BN), 0., tl.float32)
++    for g in range(groups):
++        offsets = g * 128 + tl.arange(0, 128)
++        a = tl.load(Q + rows[:, None] * K + offsets[None, :], rows[:, None] < M, other=0.)
++        w = tl.load(W + cols[:, None] * K + offsets[None, :])
++        sx = tl.load(XS + rows * groups + g, rows < M, other=0.)
++        # BN divides 128, so the entire tile shares this weight scale.
++        sw = tl.load(WS + (block_n * BN // 128) * groups + g)
++        partial = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
++        acc += partial * sx[:, None] * sw
++    tl.store(Y + rows[:, None] * N + cols[None, :], acc.to(tl.bfloat16), rows[:, None] < M)
++
++
++@torch.library.custom_op("hymm_pixelumm_triton_fp8::linear", mutates_args=())
++def _linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    m, k = x.shape
++    n, wk = weight.shape
++    if (not x.is_cuda or x.dtype != torch.bfloat16 or wk != k or k % 128 or n % 128
++            or weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.float32
++            or scale.shape != (n // 128, k // 128)
++            or any(t.device != x.device or not t.is_contiguous() for t in (x, weight, scale))):
++        raise ValueError("Expected contiguous CUDA BF16 inputs, E4M3 weights and FP32 128x128 scales")
++    if torch.cuda.get_device_capability(x.device) < (8, 9):
++        raise RuntimeError("PixelUMM Triton FP8 requires SM89 or newer")
++    out = x.new_empty((m, n))
++    if m:
++        with torch.cuda.device(x.device):
++            q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
++            xs = x.new_empty((m, k // 128), dtype=torch.float32)
++            _vae_fp8_quantize[(m * (k // 128),)](x, q, xs, num_warps=1)
++            bm, bn = (16 if m <= 16 else 64), 64
++            _vae_fp8_gemm[(triton.cdiv(m, bm) * (n // bn),)](
++                q, weight, xs, scale, out, m, n, k, bm, bn, num_warps=4, num_stages=2)
++    return out
++
++
++@_linear.register_fake
++def _linear_fake(x, weight, scale):
++    return x.new_empty((x.shape[0], weight.shape[0]))
++
++
++class TritonFP8Linear(FP8Linear):
++    """Share the serialized loader, dtype-preserving offload and BF16 checks."""
++
++    linear_op = staticmethod(_linear)
++
++    def __init__(self, *args, **kwargs):
++        raise TypeError("Use TritonFP8Linear.from_quantized with serialized PixelUMM weights")
+diff --git a/hymm/pipeline/base.py b/hymm/pipeline/base.py
+index cc886bbefc6a9a349fa0555c0167ce9985d54468..d906147b1e5e272f52fd5f62f0dbeec28ea0bddb 100644
+--- a/hymm/pipeline/base.py
++++ b/hymm/pipeline/base.py
+@@ -186,6 +186,7 @@ class BasePipeline(nn.Module):
+         # Only legacy BF16-to-FP8 conversion needs CUDA initialization.
+         from hymm.models.vae.pixelumm_decoder.prequantized import is_prequantized_pixelumm
+         fp8_enabled = (getattr(args.vae, "cutlass_fp8", False)
++                       or getattr(args.vae, "triton_fp8", False)
+                        or getattr(args.vae, "deepgemm_fp8", False))
+         pixelumm_load_on_cpu = pixelumm_offload and (
+             not fp8_enabled or is_prequantized_pixelumm(args.vae.checkpoint)
+diff --git a/quant_kernel_report.py b/quant_kernel_report.py
+index 1c8f3300ea90db694bb3e78c028cb69a72cd1c12..49a7c50a7b25ea52419d50a10d21eef46f9a98c4 100644
+--- a/quant_kernel_report.py
++++ b/quant_kernel_report.py
+@@ -13,10 +13,14 @@ import zlib
+ KERNELS = {
+     "quantize128": "_quantize128",
+     "gemm128": "_gemm128",
++    "vae_fp8_quantize": "_vae_fp8_quantize",
++    "vae_fp8_gemm": "_vae_fp8_gemm",
+     "kv_quant": "_quantize_rows",
+     "kv_dequant": "_dequantize_rows",
+     "flex": "flex_attention",
+ }
++LINEARS = (("dit128", "quantize128", "gemm128"), ("vae_fp8", "vae_fp8_quantize", "vae_fp8_gemm"))
++CACHE_VERSION = 2
+ EVENTS = re.compile(r'"traceEvents"\s*:\s*\[')
+ SEPARATOR = re.compile(r'[\s,]*')
+ 
+@@ -54,6 +58,15 @@ def events(path):
+             yield event
+ 
+ 
++def linear_metrics(result, prefix=""):
++    for group, quant, gemm in LINEARS:
++        q = result[prefix + quant + "_ms"]
++        total = q + result[prefix + gemm + "_ms"]
++        result[prefix + group + "_total_ms"] = total
++        if total:
++            result[quant + "_pct"] = 100 * q / total
++
++
+ def summarize_trace(path):
+     calls, elapsed = Counter(), Counter()
+     seen = False
+@@ -78,15 +91,13 @@ def summarize_trace(path):
+         result[key + "_ms"] = elapsed[key] / 1000
+         if calls[key]:
+             result[key + "_avg_us"] = elapsed[key] / calls[key]
+-    total = elapsed["quantize128"] + elapsed["gemm128"]
+-    if total:
+-        result["quantize128_pct"] = elapsed["quantize128"] * 100 / total
++    linear_metrics(result)
+     return result
+ 
+ 
+ def cached_trace(path, cache_dir, label):
+     stat = path.stat()
+-    stamp = [1, stat.st_size, stat.st_mtime_ns, stat.st_ino]
++    stamp = [CACHE_VERSION, stat.st_size, stat.st_mtime_ns, stat.st_ino]
+     key = hashlib.sha256(str(path).encode()).hexdigest()
+     cache = cache_dir / (key + ".json")
+     try:
+@@ -99,7 +110,7 @@ def cached_trace(path, cache_dir, label):
+     print(f"{label} reading {stat.st_size / 2**20:.1f} MiB compressed", flush=True)
+     metrics = summarize_trace(path)
+     current = path.stat()
+-    if stamp != [1, current.st_size, current.st_mtime_ns, current.st_ino]:
++    if stamp != [CACHE_VERSION, current.st_size, current.st_mtime_ns, current.st_ino]:
+         raise ValueError("Trace changed while reading")
+     try:
+         cache_dir.mkdir(exist_ok=True, parents=True)
+@@ -130,7 +141,10 @@ def case_kernels(root, row):
+     if good:
+         for key in KERNELS:
+             row["mean_" + key + "_ms"] = mean(r[key + "_ms"] for r in good)
+-        q, g = row["mean_quantize128_ms"], row["mean_gemm128_ms"]
+-        if q + g:
+-            row["quantize128_pct"] = 100 * q / (q + g)
++        linear_metrics(row, "mean_")
++        for group, quant, gemm in LINEARS:
++            row[group + "_ranks"] = sum(bool(r[quant + "_calls"] and r[gemm + "_calls"]) for r in good)
++            expected = row["compute"] != "none" if group == "dit128" else row["vae_format"] == "triton-fp8"
++            if expected and not row[group + "_ranks"]:
++                row["notes"] = (row.get("notes", "") + f" | {group} 未匹配到量化和 GEMM，请检查 Trace").strip(" |")
+     return ranks
+diff --git a/report.py b/report.py
+index 10287608395b58b3dcf5fcd0b7fa244cdd90f5ff..7451af23e106863317df37c49b4cff4704850c4c 100644
+--- a/report.py
++++ b/report.py
+@@ -119,7 +119,11 @@ def load_run(root):
+     quant = compute or manifest.name == "bench3.json" or any("_w-" in label for label in observed)
+     case_type = SequenceCase if seq else VaeCase if vae else ComputeCase if compute else QuantCase
+     make_matrix = case_type.matrix if quant else bench2.matrix
+-    all_cases = list(case_type.catalog(tile) if quant else make_matrix("all", tile))
++    backend_options = {}
++    if vae:
++        inferred = "triton" if any("_pixelumm-triton-fp8_" in label for label in observed) else "deepgemm"
++        backend_options["backend"] = settings.get("fp8_backend", inferred)
++    all_cases = list(case_type.catalog(tile, **backend_options) if quant else make_matrix("all", tile))
+     numbers = {c.label: i for i, c in enumerate(all_cases, 1)}
+     cases = {}
+     if settings:
+@@ -131,13 +135,13 @@ def load_run(root):
+             cases[c.label] = c
+         else:
+             suite = settings.get("suite", "quant" if quant and not compute else "all")
+-            cases = {c.label: c for c in make_matrix(suite, tile)}
++            cases = {c.label: c for c in make_matrix(suite, tile, **backend_options)}
+     else:
+         warnings.append("无有效实验清单，仅列出已发现的配置，无法确定原计划范围。")
+     for label in sorted(observed - cases.keys()):
+         if quant:
+             match = re.search(r"_tile(\d+)_w-", label)
+-            known = {c.label: c for c in case_type.catalog(int(match[1]))} if match else {}
++            known = {c.label: c for c in case_type.catalog(int(match[1]), **backend_options)} if match else {}
+             if label in known:
+                 cases[label] = known[label]
+             else:
+@@ -722,7 +726,9 @@ def case_detail(root, row, pairs, kernels=None):
+     if kernels:
+         html += table("逐卡量化与注意力内核", "仅计 operators Trace 中匹配名称的 GPU 内核。0 表示有 GPU 记录但未匹配，"
+                       "空值表示缺失或无法计算。Flex 按名称匹配，可同时包含 DiT 和 VAE。失败轮次仅供诊断。",
+-                      kernels, [("rank","Rank"), ("status","Trace"), ("quantize128_pct","激活量化 %")] +
++                      kernels, [("rank","Rank"), ("status","Trace"), ("dit128_total_ms","DiT 128 合计 ms"),
++                                ("quantize128_pct","DiT 量化 %"), ("vae_fp8_total_ms","VAE Triton FP8 合计 ms"),
++                                ("vae_fp8_quantize_pct","VAE 量化 %")] +
+                       [(key + suffix, label + unit) for key, label in KERNELS.items()
+                        for suffix, unit in (("_calls"," 次数"), ("_ms"," 累计 ms"), ("_avg_us"," 平均 μs"))])
+     reused = [dict(phase=p, source=row[p+"_reused_from"]) for p in PHASES if row.get(p+"_reused_from")]
+@@ -900,12 +906,18 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
+                 title = "BenchSeq · 配置和逐卡审计"
+                 extra.extend([("attention", "注意力"), ("storage_verified_ranks", "KV 格式确认卡数")])
+             if kernels:
+-                page += table("Group 128 与 PixelUMM 内核耗时", "单位为 ms，按有效 Trace 卡数取每卡累计耗时的平均值。"
+-                          "激活量化占比 = 量化 / (量化 + GEMM)。内核可能重叠，不能加总推算生成时间。"
+-                          "逐卡次数、均值与失败原因见 Case 详情或 kernels.csv。",
+-                          rows, ids + extra + [("vae_cpu","VAE 卸载"), ("operators","算子轮"),
+-                          ("trace_ranks","有效卡数"), ("generated_fps","FPS"), ("quantize128_pct","激活量化 %")] +
+-                          [("mean_" + key + "_ms", name) for key, name in KERNELS.items()])
++                page += table("DiT Group128 与 VAE Triton FP8 内核耗时",
++                              "单位为 ms，按有效 Trace 卡数取每卡累计时间的平均值。合计仅含激活量化和 GEMM。"
++                              "命中卡数要求两种内核均出现。0 表示未匹配，空白表示无数据。"
++                              "VAE 列只匹配 Triton FP8，不含 DeepGEMM 或 BF16。逐卡详情见 kernels.csv。",
++                              rows, ids + [("compute","DiT"), ("vae_format","VAE"), ("operators","算子轮"),
++                              ("trace_ranks","有效卡数"), ("dit128_ranks","DiT 命中卡"),
++                              ("mean_quantize128_ms","DiT 量化"), ("mean_gemm128_ms","DiT GEMM"),
++                              ("mean_dit128_total_ms","DiT 合计"), ("quantize128_pct","DiT 量化 %"),
++                              ("vae_fp8_ranks","VAE 命中卡"), ("mean_vae_fp8_quantize_ms","VAE 量化"),
++                              ("mean_vae_fp8_gemm_ms","VAE GEMM"), ("mean_vae_fp8_total_ms","VAE 合计"),
++                              ("vae_fp8_quantize_pct","VAE 量化 %"), ("mean_kv_quant_ms","KV 量化"),
++                              ("mean_kv_dequant_ms","KV 反量化"), ("mean_flex_ms","Flex")])
+         else:
+             title = "Bench3 · 量化与并行实验"
+             hint = ("精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"

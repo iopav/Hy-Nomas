@@ -1,30 +1,31 @@
 # BenchINT8VAE
 
-固定 480×832、整段解码、SP8/TP1、INT8 DiT 权重、INT8 KV、文本卸载开启、DiT 两种卸载关闭、VAE 卸载开启。四组只切换 PixelUMM 精度与 DiT Group 128 算子。VAE 只使用项目原生 BF16 或 DeepGEMM FP8。FP8 失败不切换后端。
+固定 480×832、整段解码、SP8/TP1、INT8 DiT 权重、INT8 KV、文本卸载开启、DiT 两种卸载关闭、VAE 卸载开启。四组只切换 PixelUMM 精度与 DiT Group 128 算子。新实验默认使用 Triton FP8，失败不自动回退。可用 `--fp8-backend deepgemm` 选择旧后端。
 
 | Case | VAE | DiT Group 128 |
 |---|---|---|
 | 1 | BF16 | 关，none |
 | 2 | BF16 | 开，all_linear |
-| 3 | 原生 FP8 | 关，none |
-| 4 | 原生 FP8 | 开，all_linear |
+| 3 | Triton FP8 | 关，none |
+| 4 | Triton FP8 | 开，all_linear |
 
 用 1→2 和 3→4 看 DiT 算子的影响，用 1→3 和 2→4 看 VAE 量化的影响。none 仍使用 INT8 权重和 BF16 线性层计算。all_linear 启用 DiT 已量化线性层的 W8A8 计算。额外指定 --suite offload 时会再跑 VAE 卸载关闭的相同四组，编号 5–8。
 
 ## 运行
 
-从已有目录继承输入、种子、BF16 解码器和 INT8 DiT 路径，另传同版本官方 PixelUMM FP8 单文件。预量化文件绕过启动时的 SM90 转换检查，是否能执行 FP8 乘法取决于服务器的 DeepGEMM。先用第三组测速验证，失败时查看该组 speed/run.log。
+从已有目录继承输入、种子、BF16 解码器和 INT8 DiT 路径，另传同版本官方 PixelUMM FP8 单文件。下面两条启动命令任选一条。第一条从旧 VAE 实验读取已保存的路径。第二条从普通 INT8 实验启动，需要提供 FP8 权重文件。
 
 ```bash
-python wait8.py -- python benchint8vae.py --from-run output/int8 --output output/vae --vae-fp8 /data/pixelumm.safetensors-fp8 --suite deepgemm-check --speed-only
+python wait8.py -- python benchint8vae.py --from-run output/vae --output output/vae_triton
+python wait8.py -- python benchint8vae.py --from-run output/int8 --output output/vae_triton --vae-fp8 /data/pixelumm.safetensors-fp8
 ```
 
-成功后扩展至四组，复用已完成的测速。后续可直接 --resume output/vae。每组默认采集 speed、modules、operators。若已验证支持，可在首次命令中去掉 --suite deepgemm-check --speed-only 直接跑四组。
+默认一次启动四组，每组采集 speed、modules、operators。旧实验使用 `--resume` 会保留 DeepGEMM，切换后端请用新目录。`--suite deepgemm-check` 专门测试旧后端。只看 Triton 第三组可用 `--case 3`。
 
 ```bash
-nohup python -u wait8.py -- python benchint8vae.py --resume output/vae --suite all > vae.log 2>&1 &
-python report.py output/vae
-python report.py output/vae --fast  # 只生成 report/quick/index.html 和汇总 CSV，跳过逐卡 Trace
+python wait8.py -- python benchint8vae.py --resume output/vae_triton
+python report.py output/vae_triton
+python report.py output/vae_triton --fast  # 跳过 Trace，不含内核耗时
 ```
 
 ## 逐卡报告
@@ -34,7 +35,12 @@ python report.py output/vae --fast  # 只生成 report/quick/index.html 和汇�
 | Trace 名称 | 统计内容 |
 |---|---|
 | _quantize128、_gemm128 | DiT 激活量化与 INT8 矩阵乘法 |
+| _vae_fp8_quantize、_vae_fp8_gemm | PixelUMM 激活量化与 Triton FP8 矩阵乘法 |
 | _quantize_rows、_dequantize_rows | KV 写入量化和读取反量化 |
 | flex_attention 或 flex_attn | 名称匹配的 Flex 内核，可能包含 DiT 和 VAE，编译改名可能漏计 |
 
 quantize128_pct 是激活量化累计耗时除以它和 _gemm128 累计耗时之和，分母为 0 时留空。总览按有效卡的累计时间求比。GPU 内核会重叠，累计时间不能直接换算为推理延迟。切换 FP8 的速度和显存差异看 comparisons.csv 中的“PixelUMM BF16 → FP8”。
+
+`results.csv` 的 `mean_dit128_total_ms` 和 `mean_vae_fp8_total_ms` 分别是两类线性层的每卡平均量化加 GEMM 时间，`vae_fp8_quantize_pct` 是 VAE 的量化占比。先核对 `trace_ranks`、`dit128_ranks` 和 `vae_fp8_ranks`。后两列统计同时命中对应量化和 GEMM 的卡数。窗口并行时部分卡可能未分到解码窗口。旧缓存升级后首次生成完整报告会重新解析 Trace。
+
+Triton 实现参照 [vLLM v0.15.1 的分块浮点矩阵乘法](https://docs.vllm.ai/en/v0.15.1/api/vllm/model_executor/layers/quantization/utils/fp8_utils/)，仅适配本项目的 E4M3 权重与 FP32 缩放系数。权重每 128×128 元素共享一个系数，激活每行每 128 元素共享一个系数。仅替换 MLP 和 Q/O 五个投影，K/V 保持 BF16。需要能编译目标 GPU FP8 指令的 Triton，无需安装 vLLM 或升级 DeepGEMM。

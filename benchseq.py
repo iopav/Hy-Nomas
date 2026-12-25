@@ -25,10 +25,11 @@ class SequenceCase(VaeCase):
         return super().label + f"_seq-{self.sequence}_" + ("sparse" if self.sparse else "dense")
 
     @classmethod
-    def catalog(cls, tile=0):
+    def catalog(cls, tile=0, *, backend="deepgemm"):
         return {
             cls(480, 832, tile, text_cpu=False, dit_cpu="off", vae_cpu=False,
-                sequence=seq, compute=scope, kv_precision=kv, sparse=sparse): ["all"]
+                sequence=seq, compute=scope, kv_precision=kv, sparse=sparse,
+                vae_format=backend + "-fp8"): ["all"]
             for seq, sparse, kv, scope in itertools.product(
                 ("short", "long"), (False, True), ("bf16", "int8"), ("none", "all_linear"))
         }

@@ -159,7 +159,7 @@ def command(case, phase, path, args):
         "inference.save_path": path, "inference.seed": args.seed,
     }
     options.update(case.options(args))
-    protected = set(options) | {"parallelism.sp_size", "parallelism.tp_size", "experiment"}
+    protected = set(options) | {"parallelism.sp_size", "parallelism.tp_size", "experiment", "model.vae.triton_fp8"}
     overrides = []
     for item in args.overrides:
         key, sep, _ = item.partition("=")
@@ -192,7 +192,7 @@ def reuse_inputs(args):
         if not src:
             raise ValueError("No command.json under --from-run")
     argv = json.loads(src.read_text(encoding="utf-8"))["argv"]
-    if "model.vae.deepgemm_fp8=true" in argv:
+    if any(a in argv for a in ("model.vae.deepgemm_fp8=true", "model.vae.triton_fp8=true")):
         if args.benchmark in FP8_GRIDS:
             args.vae_fp8 = args.vae_fp8 or next((a.split("=", 1)[1] for a in argv
                                                if a.startswith("model.vae.checkpoint=")), None)
@@ -327,6 +327,11 @@ def restore(args):
     if args.benchmark in FP8_GRIDS and not (root / f"{args.benchmark}.json").exists():
         raise ValueError("Use --from-run OLD_DIR --output NEW_DIR for the first run of this benchmark")
     saved = json.loads((root / f"{args.benchmark}.json").read_text(encoding="utf-8"))
+    if args.benchmark in FP8_GRIDS:
+        backend = saved.get("fp8_backend", "deepgemm")
+        if args.fp8_backend and args.fp8_backend != backend:
+            raise ValueError("Cannot change FP8 backend on resume. Use --from-run OLD --output NEW.")
+        args.fp8_backend = backend
     if args.benchmark in FP8_GRIDS and saved.get("vae_fp8"):
         if args.vae_fp8 and args.vae_fp8 != saved["vae_fp8"]:
             raise ValueError("Cannot change --vae-fp8 during resume")
@@ -370,6 +375,8 @@ def main(argv=None, *, case_type=QuantCase):
     else:
         if case_type.benchmark in FP8_GRIDS:
             parser.add_argument("--vae-fp8", help="serialized PixelUMM FP8 file")
+            parser.add_argument("--fp8-backend", choices=("triton", "deepgemm"),
+                                help="default triton for new runs, preserve saved backend on resume")
         if case_type.benchmark == "benchseq":
             parser.add_argument("--short", "--short-prompt", dest="short_prompt", help="short prompt or input file")
             parser.add_argument("--long", "--long-prompt", dest="long_prompt", help="long prompt or input file")
@@ -412,9 +419,18 @@ def main(argv=None, *, case_type=QuantCase):
         print(f"History: recent, past_frames={args.past_frames}")
         if args.suite not in case_type.suites:
             parser.error(f"Invalid suite for {args.benchmark}: {args.suite}")
-        cases = case_type.matrix(args.suite, tile=args.tile)
+        backend_options = {}
+        if args.benchmark in FP8_GRIDS:
+            if args.suite == "deepgemm-check":
+                if args.fp8_backend == "triton":
+                    parser.error("Use --case 3 for a single Triton FP8 run")
+                args.fp8_backend = "deepgemm"
+            args.fp8_backend = args.fp8_backend or "triton"
+            backend_options["backend"] = args.fp8_backend
+            print(f"PixelUMM FP8 backend: {args.fp8_backend}")
+        cases = case_type.matrix(args.suite, tile=args.tile, **backend_options)
         if args.case is not None:
-            full = list(case_type.catalog(args.tile))
+            full = list(case_type.catalog(args.tile, **backend_options))
             if not 1 <= args.case <= len(full) or full[args.case - 1] not in cases:
                 valid = [i for i, c in enumerate(full, 1) if c in cases]
                 parser.error(f"Valid --case IDs for {args.suite}: {valid}")
@@ -511,7 +527,7 @@ def run_jobs(args, parser, root, jobs, devices, env):
     if not args.dry_run and not manifest.exists():
         saved = {k: vars(args)[k] for k in SAVED_KEYS}
         if args.benchmark in FP8_GRIDS:
-            saved["vae_fp8"] = args.vae_fp8
+            saved.update(vae_fp8=args.vae_fp8, fp8_backend=args.fp8_backend)
         if args.benchmark == "benchseq":
             saved.update(short_prompt=args.short_prompt, long_prompt=args.long_prompt)
         manifest.write_text(json.dumps(saved, indent=2), encoding="utf-8")
