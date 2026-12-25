@@ -21,6 +21,7 @@ SIGNATURE_KEYS = ("prompt_sha256", "seed", "steps", "frames", "playback_fps", "s
 SAVED_KEYS = ("config", "seed", "tile", "overlap", "no_warmup", "overrides", "case",
               "bf16", "int8", "history", "past_frames", "suite")
 OFFLOAD_SUITES = ("dit-off", "all-off", "offload")
+FP8_GRIDS = ("benchint8vae", "benchseq")
 
 
 def offload_matrix(catalog, suite):
@@ -177,13 +178,13 @@ def command(case, phase, path, args):
 def reuse_inputs(args):
     src = args.from_run
     previous = {}
-    for name in ("benchint8vae.json", "benchint8.json", "bench3.json"):
+    for name in ("benchseq.json", "benchint8vae.json", "benchint8.json", "bench3.json"):
         if not (src / name).is_file():
             continue
         previous = json.loads((src / name).read_text(encoding="utf-8"))
         args.bf16 = args.bf16 or previous.get("bf16")
         args.int8 = args.int8 or previous.get("int8")
-        if args.benchmark == "benchint8vae":
+        if args.benchmark in FP8_GRIDS:
             args.vae_fp8 = args.vae_fp8 or previous.get("vae_fp8")
         break
     if src.is_dir():
@@ -192,7 +193,7 @@ def reuse_inputs(args):
             raise ValueError("No command.json under --from-run")
     argv = json.loads(src.read_text(encoding="utf-8"))["argv"]
     if "model.vae.deepgemm_fp8=true" in argv:
-        if args.benchmark == "benchint8vae":
+        if args.benchmark in FP8_GRIDS:
             args.vae_fp8 = args.vae_fp8 or next((a.split("=", 1)[1] for a in argv
                                                if a.startswith("model.vae.checkpoint=")), None)
         argv = [a for a in argv if not a.startswith("model.vae.checkpoint=")]
@@ -323,10 +324,10 @@ def copy_pass(root, path, source, record):
 
 def restore(args):
     root = args.resume
-    if args.benchmark == "benchint8vae" and not (root / "benchint8vae.json").exists():
-        raise ValueError("Use --from-run OLD_DIR --output NEW_DIR for the first BenchINT8VAE run")
+    if args.benchmark in FP8_GRIDS and not (root / f"{args.benchmark}.json").exists():
+        raise ValueError("Use --from-run OLD_DIR --output NEW_DIR for the first run of this benchmark")
     saved = json.loads((root / f"{args.benchmark}.json").read_text(encoding="utf-8"))
-    if args.benchmark == "benchint8vae" and saved.get("vae_fp8"):
+    if args.benchmark in FP8_GRIDS and saved.get("vae_fp8"):
         if args.vae_fp8 and args.vae_fp8 != saved["vae_fp8"]:
             raise ValueError("Cannot change --vae-fp8 during resume")
         args.vae_fp8 = saved["vae_fp8"]
@@ -334,9 +335,11 @@ def restore(args):
         raise ValueError(f"Bench3 requires recent history. Use --from-run {root} --output NEW_DIR instead of --resume.")
     # Legacy full runs did not record a suite. Let main select today's full matrix.
     new_scope = (args.suite in OFFLOAD_SUITES and args.suite != saved.get("suite")) or args.suite == "full"
-    if args.benchmark == "benchint8vae" and args.suite and args.suite != saved.get("suite"):
+    if args.benchmark in FP8_GRIDS and args.suite and args.suite != saved.get("suite"):
         new_scope = True
-    for key in SAVED_KEYS:
+    if args.benchmark == "benchseq" and args.suite == "all":
+        new_scope = True
+    for key in SAVED_KEYS + (("short_prompt", "long_prompt") if args.benchmark == "benchseq" else ()):
         if new_scope and key == "case":
             continue
         if key in saved:
@@ -365,8 +368,11 @@ def main(argv=None, *, case_type=QuantCase):
         parser.add_argument("--reuse", action="append", type=Path, default=[], metavar="DIR",
                             help="reuse complete matching passes from a bench2/bench3 run (repeatable)")
     else:
-        if case_type.benchmark == "benchint8vae":
+        if case_type.benchmark in FP8_GRIDS:
             parser.add_argument("--vae-fp8", help="serialized PixelUMM FP8 file")
+        if case_type.benchmark == "benchseq":
+            parser.add_argument("--short", "--short-prompt", dest="short_prompt", help="short prompt or input file")
+            parser.add_argument("--long", "--long-prompt", dest="long_prompt", help="long prompt or input file")
         parser.set_defaults(reuse=[])
     dest = parser.add_mutually_exclusive_group()
     dest.add_argument("--output", type=Path)
@@ -456,20 +462,22 @@ def main(argv=None, *, case_type=QuantCase):
 
 
 def run_jobs(args, parser, root, jobs, devices, env):
-    results, resolutions, reference = {}, {}, None
+    results, resolutions = {}, {}
+    # Only BenchSeq varies the prompt and segment schedule within a run.
+    signatures = {}
     if args.resume and (root / "summary.csv").is_file():
         with (root / "summary.csv").open(encoding="utf-8-sig", newline="") as stream:
             for old in csv.DictReader(stream):
                 results[old["case"], old["phase"]] = old
-    if args.reuse or args.suite in OFFLOAD_SUITES or args.benchmark == "benchint8vae":
+    if args.reuse or args.suite in OFFLOAD_SUITES or args.benchmark in FP8_GRIDS:
         # A restricted --suite can have no local successes but still share a run with other cases.
         for old in results.values():
             if old.get("status") != "ok" or not all(old.get(k) for k in SIGNATURE_KEYS):
                 continue
             sig = tuple(old[k] for k in SIGNATURE_KEYS)
-            if reference is not None and sig != reference:
+            group = old["sequence"] if args.benchmark == "benchseq" else None
+            if signatures.setdefault(group, sig) != sig:
                 parser.error("Inconsistent input signatures in destination")
-            reference = sig
     pending = []
     # Validate all existing jobs before touching a previous attempt.
     for case, groups, phase, path, cmd in jobs:
@@ -491,9 +499,8 @@ def run_jobs(args, parser, root, jobs, devices, env):
                 parser.error(f"Command or GPU settings changed for {path}. Use the original settings.")
             if previous.get("status") == "ok" and complete(path, phase, world):
                 sig = tuple(previous[k] for k in SIGNATURE_KEYS)
-                if reference is not None and sig != reference:
+                if signatures.setdefault(getattr(case, "sequence", None), sig) != sig:
                     parser.error("Inconsistent input signatures in saved results")
-                reference = sig
                 if resolutions.setdefault((case.height, case.width), previous["actual_hw"]) != previous["actual_hw"]:
                     parser.error("Inconsistent resolutions in saved results")
                 previous["suite"] = ",".join(groups)
@@ -503,10 +510,12 @@ def run_jobs(args, parser, root, jobs, devices, env):
     manifest = root / f"{args.benchmark}.json"
     if not args.dry_run and not manifest.exists():
         saved = {k: vars(args)[k] for k in SAVED_KEYS}
-        if args.benchmark == "benchint8vae":
+        if args.benchmark in FP8_GRIDS:
             saved["vae_fp8"] = args.vae_fp8
+        if args.benchmark == "benchseq":
+            saved.update(short_prompt=args.short_prompt, long_prompt=args.long_prompt)
         manifest.write_text(json.dumps(saved, indent=2), encoding="utf-8")
-    elif not args.dry_run and args.benchmark == "benchint8vae":
+    elif not args.dry_run and args.benchmark in FP8_GRIDS:
         saved = json.loads(manifest.read_text(encoding="utf-8"))
         saved.update(vae_fp8=args.vae_fp8)
         if args.case is None and args.suite in ("all", "offload"):
@@ -531,11 +540,11 @@ def run_jobs(args, parser, root, jobs, devices, env):
             case, groups, phase, path, cmd, settings = job
             record = dict(env=settings, argv=cmd)
             size = (case.height, case.width)
-            match = reusable_pass(args.reuse_index, case, phase, record, reference, resolutions.get(size))
+            match = reusable_pass(args.reuse_index, case, phase, record, signatures.get(None), resolutions.get(size))
             if not match:
                 remaining.append(job)
                 continue
-            source, row, reference = match
+            source, row, signatures[None] = match
             resolutions[size] = row["actual_hw"]
             print(f"REUSE {source} -> {path}", flush=True)
             if not args.dry_run:
@@ -569,13 +578,15 @@ def run_jobs(args, parser, root, jobs, devices, env):
         try:
             with log.open("w") as stream:
                 subprocess.run(cmd, env={**env, **settings}, stdout=stream, stderr=subprocess.STDOUT, check=True)
-            info = collect(path, phase, "seg_ar", False, world)
+            info = collect(path, phase, "seg_ar", getattr(case, "sparse", False), world)
             signature = tuple(str(info[k]) for k in SIGNATURE_KEYS)
+            group = getattr(case, "sequence", None)
+            reference = signatures.get(group)
             if reference is not None and reference != signature:
                 raise ValueError("Input, seed, steps, frames, fps or segment schedule changed")
             if resolutions.setdefault((case.height, case.width), info["actual_hw"]) != info["actual_hw"]:
                 raise ValueError("Actual resolution changed within comparison")
-            reference = signature
+            signatures[group] = signature
             row.update(info)
             if case.stream:
                 row.update(stream_metrics(log))

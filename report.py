@@ -15,6 +15,7 @@ import bench2
 from bench3 import QuantCase
 from benchint8 import ComputeCase
 from benchint8vae import VaeCase
+from benchseq import SequenceCase
 from quant_kernel_report import KERNELS, case_kernels
 
 PHASES = ("speed", "modules", "operators")
@@ -81,7 +82,7 @@ def load_grid(root, rows, warnings, grid):
 
 def load_run(root):
     rows, warnings = {}, []
-    manifest = next((root / name for name in ("benchint8vae.json", "benchint8.json", "bench3.json")
+    manifest = next((root / name for name in ("benchseq.json", "benchint8vae.json", "benchint8.json", "bench3.json")
                      if (root / name).exists()), root / "bench2.json")
     settings = {}
     if manifest.exists():
@@ -112,10 +113,11 @@ def load_run(root):
         return load_grid(root, rows, warnings, grid)
     tile = int(settings.get("tile", 0))
     observed = {k[0] for k in rows} | {p.name for p in root.glob("*_dit-*_tile*") if p.is_dir()}
-    vae = manifest.name == "benchint8vae.json" or any("_pixelumm-" in label for label in observed)
+    seq = manifest.name == "benchseq.json" or any("_seq-" in label for label in observed)
+    vae = seq or manifest.name == "benchint8vae.json" or any("_pixelumm-" in label for label in observed)
     compute = vae or manifest.name == "benchint8.json" or any("_compute-" in label for label in observed)
     quant = compute or manifest.name == "bench3.json" or any("_w-" in label for label in observed)
-    case_type = VaeCase if vae else ComputeCase if compute else QuantCase
+    case_type = SequenceCase if seq else VaeCase if vae else ComputeCase if compute else QuantCase
     make_matrix = case_type.matrix if quant else bench2.matrix
     all_cases = list(case_type.catalog(tile) if quant else make_matrix("all", tile))
     numbers = {c.label: i for i, c in enumerate(all_cases, 1)}
@@ -149,7 +151,7 @@ def load_run(root):
         cases[label] = bench2.Case(int(h), int(w), int(size), stream == "1", text == "1",
                                    dit, vae == "1", int(sp), int(tp))
     if not cases:
-        raise ValueError("找不到实验配置，请指定 benchmark_5090、bench2、bench3、benchint8 或 benchint8vae 的结果目录")
+        raise ValueError("找不到有效实验配置，请指定 benchmark_5090、bench2、bench3、benchint8、benchint8vae 或 benchseq 的结果目录")
     if quant:
         for label, case in cases.items():
             saved = rows.get((label, "speed"), {})
@@ -303,11 +305,40 @@ def summarize(root, case, num, records):
                         notes.append("各卡采样帧不一致，汇总仅显示 Rank 0")
                 except IO_ERRORS:
                     notes.append("CPU 归档或采样帧记录不完整")
+    if isinstance(case, SequenceCase) and out["speed"] == "ok":
+        expected = "int8" if case.kv_precision == "int8" else "none"
+        out["storage_verified_ranks"] = sum(a.get("kv_storage_format") == expected for a in audits)
+        if out["storage_verified_ranks"] != world:
+            notes.append("KV 存储格式与配置不符或缺少审计")
+        metrics = read_metrics(root / case.label / "speed", "*.performance.json")
+        try:
+            if len(metrics["ranks"]) != world or {r["rank"] for r in metrics["ranks"]} != set(range(world)):
+                raise ValueError("missing or duplicate ranks")
+            chunks = metrics["chunks"]
+            out.update(text_tokens=sum(int(v["valid_text_tokens"]) for v in chunks),
+                       video_tokens=sum(int(v["video_tokens"]) for v in chunks),
+                       max_valid_q=max(int(v["valid_q_tokens"]) for v in chunks),
+                       sparse_ranks=sum(int(r["sparse_calls"]) > 0 for r in metrics["ranks"]))
+            if out["sparse_ranks"] != (world if case.sparse else 0):
+                notes.append("稀疏调用卡数与配置不符")
+        except IO_ERRORS:
+            notes.append("缺少测速轮实际 Token 或稀疏调用数据")
     out["notes"] = " | ".join(notes)
     return out
 
 
 def comparison_bases(c):
+    if isinstance(c, SequenceCase):
+        bases = []
+        if c.compute != "none":
+            bases.append(("Group128", replace(c, compute="none")))
+        if c.kv_precision == "int8":
+            bases.append(("INT8 KV", replace(c, kv_precision="bf16")))
+        if c.sparse:
+            bases.append(("Sparse", replace(c, sparse=False)))
+        if len(bases) == 3:
+            bases.append(("三项全开 vs 全关", replace(c, compute="none", kv_precision="bf16", sparse=False)))
+        return bases
     if isinstance(c, GridCase):
         if c.rollout == "chunk_ar" and not c.sparse:
             return [("Dense · SegAR → ChunkAR", replace(c, rollout="seg_ar"))]
@@ -370,12 +401,22 @@ def comparisons(cases, rows):
                             baseline_stream=base.stream, target_stream=c.stream,
                             baseline_offload=base.dit_cpu, target_offload=c.dit_cpu)
             keys = (*SIGNATURE, "overlap")
+            if isinstance(c, SequenceCase):
+                pair.update(sequence=c.sequence, baseline_sparse=base.sparse, target_sparse=c.sparse)
+                keys += ("text_tokens", "video_tokens", "max_valid_q")
             if isinstance(c, GridCase):
                 keys = SIGNATURE
                 if c.rollout != base.rollout:
                     keys = tuple(k for k in keys if k != "chunk_latents")
             if a["speed"] != "ok" or b["speed"] != "ok":
                 pair["status"] = f'{a["speed"]} → {b["speed"]}'
+            elif isinstance(c, SequenceCase) and any(
+                    r.get("sparse_ranks") != (r["sp"] if r["sparse"] else 0)
+                    or r.get("storage_verified_ranks") != r["sp"]
+                    or r.get("history_verified_ranks") != r["sp"]
+                    or (r["kv_precision"] == "int8" and r.get("kv_int8_verified_ranks") != r["sp"])
+                    for r in (a, b)):
+                pair["status"] = "稀疏、历史或 INT8 KV 审计不全"
             elif any(a.get(k) in (None, "") or a.get(k) != b.get(k) for k in keys):
                 pair["status"] = "输入或尺寸不一致 / 信息不全"
             elif isinstance(c, GridCase) and c.rollout == "chunk_ar" and (
@@ -388,6 +429,22 @@ def comparisons(cases, rows):
                     pair["delta_gib"] = b["peak_allocated_gib"] - a["peak_allocated_gib"]
             pairs.append(pair)
     return pairs
+
+
+def sequence_gains(pairs):
+    grouped = {}
+    for p in pairs:
+        key = (p["comparison"], p["baseline_compute"], p["baseline_kv"], p["baseline_sparse"])
+        row = grouped.setdefault(key, dict(comparison=key[0], compute=key[1], kv=key[2],
+                                           attention="Sparse" if key[3] else "Dense",
+                                           resolution=p["resolution"]))
+        seq = p["sequence"]
+        row[seq + "_ids"] = f'{p["baseline"]} → {p["target"]}'
+        row[seq + "_status"] = p["status"]
+        if p["status"] == "ok":
+            row[seq + "_speedup"] = p["speedup"]
+            row[seq + "_delta_gib"] = p.get("delta_gib")
+    return list(grouped.values())
 
 
 
@@ -730,11 +787,16 @@ def case_detail(root, row, pairs, kernels=None):
 
 def render(root, rows, pairs, warnings, kernels=None):
     ids = [("id", "编号"), ("resolution", "请求尺寸")]
+    sequence_run = "sequence" in rows[0]
+    if sequence_run:
+        ids.append(("sequence", "输入"))
     valid = [r for r in rows if r["speed"] == "ok"]
     bad = [r for r in rows if r["notes"] or any(r[p] != "ok" for p in PHASES)]
     cards = []
-    for res in dict.fromkeys(r["resolution"] for r in rows):
-        group = [r for r in valid if r["resolution"] == res]
+    for res, seq in dict.fromkeys((r["resolution"], r.get("sequence")) for r in rows):
+        group = [r for r in valid if r["resolution"] == res and r.get("sequence") == seq]
+        if seq:
+            res += " · " + seq
         best = max(group, key=lambda r: r["generated_fps"], default=None)
         if best:
             text = f'#{best["id"]} · {best["generated_fps"]:.2f} FPS'
@@ -760,6 +822,9 @@ def render(root, rows, pairs, warnings, kernels=None):
             if "compute" in r:
                 mode = "W8A16 (none)" if r["compute"] == "none" else f'W8A8 ({r["compute"]})'
                 r["config"] = mode + " · PixelUMM " + r["vae_format"].upper() + " · " + r["config"]
+                if sequence_run:
+                    r["attention"] = "Sparse" if r["sparse"] else "Dense"
+                    r["config"] = f'{r["sequence"]} · {r["attention"]} · ' + r["config"]
     options = "".join(f"<option>{v}</option>" for v in dict.fromkeys(r["resolution"] for r in rows))
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Hy-Nomas 离线实验</title>
@@ -797,6 +862,22 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
              f'<header>{"".join(cards)}</header>')
     page += "".join(f'<p class="warn">{escape(w)}</p>' for w in dict.fromkeys(warnings))
     page += f'<label>表格按请求尺寸筛选 <select id="res"><option value="">全部</option>{options}</select></label>'
+    if sequence_run:
+        page += table("BenchSeq · 长短输入的加速收益",
+                      "每行列出基准配置。加速比为同一输入下目标 FPS ÷ 基准 FPS，大于 1 表示加速。"
+                      "除最后的组合对照外，每对只改一项。显存差为目标减基准，负数表示节省。",
+                      sequence_gains(pairs),
+                      [("comparison","变化"), ("compute","基准计算"), ("kv","基准 KV"), ("attention","基准注意力")] +
+                      [(seq + "_" + key, label + title) for seq, label in (("short","短"), ("long","长"))
+                       for key, title in (("ids","编号"), ("speedup","加速比"), ("delta_gib","显存差 GiB"), ("status","状态"))])
+        page += table("实测序列长度与生成速度",
+                      "short 和 long 是输入标签。文本和视频 Token 按段求和，最大有效 Q 是单段有效文本加视频 Token。"
+                      "最大 Q 和 KV 槽位包含预留空间。不同输入间的差异也可能来自内容、段数或时长。",
+                      rows, ids + [("compute","计算"), ("kv_precision","KV"), ("attention","注意力"),
+                      ("sparse_ranks","稀疏调用卡数"), ("speed","测速"), ("generated_fps","FPS"),
+                      ("realtime_ratio","实时倍率"), ("seconds","秒"), ("frames","帧数"), ("segments","段数"),
+                      ("segment_latents","段长"), ("text_tokens","有效文本 Token"), ("video_tokens","视频 Token"),
+                      ("max_valid_q","最大有效 Q"), ("max_q_slots","最大 Q 槽位"), ("max_kv_slots","最大 KV 槽位")])
     if "rollout" in rows[0]:
         page += table("5090 实验一 · SegAR 与 ChunkAR", "固定编号包含两组原生不支持的 ChunkAR + Sparse。"
                       "每个尺寸以 SegAR Dense 为基准，分别比较稀疏注意力和分块生成。块长单位为 latent 帧。",
@@ -815,6 +896,9 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
             hint = ("none 为 W8A16 基线。img_mlp 仅对图像 MLP 启用 W8A8，all_linear 覆盖全部受支持的 INT8 线性层。"
                     "计算范围来自实验配置，KV 列表示缓存存储精度。")
             extra = [("compute", "W8A8 范围"), ("vae_format", "PixelUMM 精度")]
+            if sequence_run:
+                title = "BenchSeq · 配置和逐卡审计"
+                extra.extend([("attention", "注意力"), ("storage_verified_ranks", "KV 格式确认卡数")])
             if kernels:
                 page += table("Group 128 与 PixelUMM 内核耗时", "单位为 ms，按有效 Trace 卡数取每卡累计耗时的平均值。"
                           "激活量化占比 = 量化 / (量化 + GEMM)。内核可能重叠，不能加总推算生成时间。"
@@ -848,7 +932,8 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
     page += table("02　需要核查的轮次", "无记录可能是仅测速或尚未启动。未完成可能仍在运行。错误分类来自日志末尾和汇总信息，请核对 实验名/轮次/run.log。",
                   bad, ids + [("speed","speed"), ("modules","modules"), ("operators","operators"), ("notes","诊断与缺失"), ("case","实验名")])
     page += table("03　成对比较", "加速比为目标 FPS ÷ 基准 FPS，显存差为目标减基准。负显存差表示节省显存。仅使用成功且输入签名匹配的 speed。",
-                  pairs, [("resolution","尺寸"), ("comparison","变量"), ("baseline","基准"), ("target","目标"),
+                  pairs, ([("sequence","输入")] if sequence_run else []) +
+                         [("resolution","尺寸"), ("comparison","变量"), ("baseline","基准"), ("target","目标"),
                           ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比"),
                           ("fps_change_pct","FPS 变化 %"), ("delta_gib","显存差 GiB"), ("status","可比性")])
     page += table("04　各组最慢进程的模块耗时", "单位为秒。按 modules 总耗时选卡，展示该卡扣除嵌套阶段的耗时。流式解码可能绕过 VAE 计时。未归因包含采集开销。",
@@ -898,6 +983,14 @@ def export(root, *, fast=False):
     print(f"Summarizing {len(cases)} cases", flush=True)
     mapped = {c: summarize(root, c, numbers.get(c.label, "?"), records) for c in cases}
     rows = list(mapped.values())
+    if "sequence" in rows[0]:
+        measured = {r["sequence"]: r for r in rows if r["speed"] == "ok" and "max_valid_q" in r}
+        if len(measured) == 2:
+            short, long = measured["short"], measured["long"]
+            if short["prompt_sha256"] == long["prompt_sha256"]:
+                warnings.append("长短输入实际使用了相同的 prompt，请检查文件和截断设置。")
+            if long["max_valid_q"] <= short["max_valid_q"]:
+                warnings.append("长输入的最大有效 Q 未超过短输入，请结合总 Token、段数和实际帧数解读。")
     for row in rows:
         if "compute" in row:
             row.setdefault("vae_format", "bf16")
@@ -921,6 +1014,10 @@ def export(root, *, fast=False):
 def write_report(root, output, rows, pairs, warnings, kernels):
     page = render(root, rows, pairs, warnings, kernels)
     extra_tables = []
+    if "sequence" in rows[0]:
+        extra_tables.append(("sequence_gains.csv", sequence_gains(pairs),
+                             ["comparison", "compute", "kv", "attention", "short_ids", "short_speedup",
+                              "long_ids", "long_speedup", "short_delta_gib", "long_delta_gib"]))
     if kernels:
         extra_tables.append(("kernels.csv", [rank for group in kernels.values() for rank in group],
                              ["id", "rank", "status", "compute", "vae_format", "quantize128_pct"] +
@@ -957,7 +1054,7 @@ def write_report(root, output, rows, pairs, warnings, kernels):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="benchmark_5090, bench2, bench3, benchint8 or benchint8vae output directory")
+    parser.add_argument("root", type=Path, help="benchmark_5090, bench2, bench3, benchint8, benchint8vae or benchseq output directory")
     parser.add_argument("--fast", action="store_true", help="INT8: only write report/quick, skipping Chrome traces")
     try:
         args = parser.parse_args()

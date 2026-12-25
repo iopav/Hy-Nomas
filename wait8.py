@@ -16,7 +16,7 @@ import time
 
 
 POLICY = "HY_WAIT8_POLICY"
-GRIDS = {"bench2.py", "bench3.py", "benchint8.py", "benchint8vae.py", "benchmark_5090.py"}
+GRIDS = {"bench2.py", "bench3.py", "benchint8.py", "benchint8vae.py", "benchseq.py", "benchmark_5090.py"}
 
 
 def report(message):
