@@ -18,10 +18,9 @@ inference.dit_weight_quantization=int8 inference.torch_compile=false inference.d
 
 ## 实验
 
-先在目标 GPU 上执行单层数值测试。集群实验沿用 bench3 的 Linux 启动脚本、SP8、TP1、预热、recent 历史窗口和采集逻辑。需要将已有实验目录和权重路径换为集群上的实际路径。
+集群实验沿用 bench3 的 Linux 启动脚本、SP8、TP1、预热、recent 历史窗口和采集逻辑。需要将已有实验目录和权重路径换为集群上的实际路径。
 
 ```bash
-python -m pytest -q tests/inference/test_int8_group_gemm.py
 python benchint8.py --suite quick --dry-run
 python benchint8.py --from-run /path/to/bench3 --int8 /path/to/dit_int8.safetensors --suite quick --speed-only --output output/int8_quick
 python benchint8.py --resume output/int8_quick --suite all --profile
@@ -45,6 +44,25 @@ summary.csv 和 fps.csv 记录原始指标。comparison.csv 只配对成功的 s
 
 使用 `python report.py output/int8 --fast` 可直接查看 `report/quick/index.html`，保留已有模块和算子汇总，跳过逐卡 Trace 解析。默认命令也会先生成快速报告，再打印每组每卡的解析进度。成功解析的结果保存在 `report/.trace-cache`，中断后重新运行可复用未变更文件的统计。
 
+## 按报告编号下载和清理旧轮次
+
+在服务器仓库根目录运行以下命令。把 `output/int8` 换成实验根目录，编号采用 report.py 的 Case ID，无需先生成 HTML。建议等选中的实验结束后再打包。
+
+```bash
+python find_cases.py output/int8 63 61
+python find_cases.py output/int8 63 61 --pack
+python find_cases.py output/int8 63 61 --videos
+```
+
+第一条打印绝对路径。第二条生成 `output/int8/cases_63_61.zip`，包含当前轮次的日志、视频和 Trace 等文件。第三条仅收集各轮 MP4 到 `output/int8/videos_63_61.zip`。两种打包都排除 previous 目录和符号链接，保留原文件，不覆盖同名 ZIP。为加快打包，ZIP 不压缩，需预留与文件总量相当的空间。
+
+```bash
+python clean_previous.py output/int8
+python clean_previous.py output/int8 --delete
+```
+
+先预览，再按需执行第二条永久删除。清理覆盖该实验根目录下所有已识别的 Case，仅检查 speed、modules、operators 的时间戳归档。旧轮次状态会被重试覆盖，因此脚本根据 run.log 末尾的失败特征筛选，保留含 performance.json 或 segments.csv 的目录及无法判断的归档。删除时会重新扫描，建议暂停重试后操作。
+
 `report/results.csv` 的 compute 列记录请求的计算范围。`report/comparisons.csv` 中筛选 comparison 以 W8A16 开头的行，查看 img_mlp 和 all_linear 相对同配置 none 的加速比和显存变化。失败或输入不匹配时保留状态并留空加速比。
 
 ## 实现和撤销
@@ -52,7 +70,7 @@ summary.csv 和 fps.csv 记录原始指标。comparison.csv 只配对成功的 s
 - configs/config.yaml 定义开关，hymm/pipeline/base.py 校验并选择层。
 - hymm/models/dit/modules/int8_stored_bf16_linear.py 保留原路径并分派计算。
 - hymm/models/dit/modules/int8_group_gemm.py 参考 [vLLM v0.15.1 分块算法](https://docs.vllm.ai/en/v0.15.1/api/vllm/model_executor/layers/quantization/utils/int8_utils/) 独立实现。每 token 每 128 个输入特征动态量化一次，权重每输出通道每 128 个输入特征一个 scale。INT32 局部点积按组缩放后 FP32 累加，加偏置后写 BF16。分组和输出 tile 独立，尾组掩码补零。
-- bench3.py 提供共用调度入口，benchint8.py 定义矩阵和配对表。tests/inference/test_benchint8.py 与 test_int8_group_gemm.py 覆盖调度及计算。
+- bench3.py 提供共用调度入口，benchint8.py 定义矩阵和配对表。
 
 本地源码回退补丁保存在 Git 忽略的 outputs 目录。运行以下命令前先保留后续自定义修改。检查失败时不要强行应用。反向应用会移除本次新增的文件和修改，保留其他工作区文件与实验结果。
 
