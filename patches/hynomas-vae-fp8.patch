@@ -57,7 +57,6 @@ index c94d1194f3bf92ae33c5581d9affba77aed6140f..4e91a708dd8481dd9c6f5afde66a9dcc
 +
 +Triton 实现参照 [vLLM v0.15.1 的分块浮点矩阵乘法](https://docs.vllm.ai/en/v0.15.1/api/vllm/model_executor/layers/quantization/utils/fp8_utils/)，仅适配本项目的 E4M3 权重与 FP32 缩放系数。权重每 128×128 元素共享一个系数，激活每行每 128 元素共享一个系数。仅替换 MLP 和 Q/O 五个投影，K/V 保持 BF16。需要能编译目标 GPU FP8 指令的 Triton，无需安装 vLLM 或升级 DeepGEMM。
 diff --git a/BENCHSEQ.md b/BENCHSEQ.md
-index 1b05dbe3bdc9d592668b0ca0b2ee666d73fdad41..f086c3300c3166ccaf7d8ec06b95d171956d2429 100644
 --- a/BENCHSEQ.md
 +++ b/BENCHSEQ.md
 @@ -1,6 +1,15 @@
@@ -73,7 +72,7 @@ index 1b05dbe3bdc9d592668b0ca0b2ee666d73fdad41..f086c3300c3166ccaf7d8ec06b95d171
 +python report.py output/seq_triton
 +```
 +
-+完整 HTML 的“DiT Group128 与 VAE Triton FP8 内核耗时”表列出两者的量化时间、矩阵乘法时间、合计和量化占比。按 Case 查看各卡调用次数、累计毫秒和单次平均微秒。快速报告跳过这些数据。列名和计时口径见 [逐卡报告](BENCHINT8VAE.md#逐卡报告)。
++完整 HTML 的“DiT 线性层”和“VAE 线性层”两张表列出两者的量化时间、矩阵乘法时间、合计和量化占比。按 Case 查看各卡调用次数、累计毫秒和单次平均微秒。快速报告跳过这些数据。列名和计时口径见 [逐卡报告](BENCHINT8VAE.md#逐卡报告)。
  
  ## 启动
  
@@ -426,84 +425,7 @@ index cc886bbefc6a9a349fa0555c0167ce9985d54468..d906147b1e5e272f52fd5f62f0dbeec2
                         or getattr(args.vae, "deepgemm_fp8", False))
          pixelumm_load_on_cpu = pixelumm_offload and (
              not fp8_enabled or is_prequantized_pixelumm(args.vae.checkpoint)
-diff --git a/quant_kernel_report.py b/quant_kernel_report.py
-index 1c8f3300ea90db694bb3e78c028cb69a72cd1c12..49a7c50a7b25ea52419d50a10d21eef46f9a98c4 100644
---- a/quant_kernel_report.py
-+++ b/quant_kernel_report.py
-@@ -13,10 +13,14 @@ import zlib
- KERNELS = {
-     "quantize128": "_quantize128",
-     "gemm128": "_gemm128",
-+    "vae_fp8_quantize": "_vae_fp8_quantize",
-+    "vae_fp8_gemm": "_vae_fp8_gemm",
-     "kv_quant": "_quantize_rows",
-     "kv_dequant": "_dequantize_rows",
-     "flex": "flex_attention",
- }
-+LINEARS = (("dit128", "quantize128", "gemm128"), ("vae_fp8", "vae_fp8_quantize", "vae_fp8_gemm"))
-+CACHE_VERSION = 2
- EVENTS = re.compile(r'"traceEvents"\s*:\s*\[')
- SEPARATOR = re.compile(r'[\s,]*')
- 
-@@ -54,6 +58,15 @@ def events(path):
-             yield event
- 
- 
-+def linear_metrics(result, prefix=""):
-+    for group, quant, gemm in LINEARS:
-+        q = result[prefix + quant + "_ms"]
-+        total = q + result[prefix + gemm + "_ms"]
-+        result[prefix + group + "_total_ms"] = total
-+        if total:
-+            result[quant + "_pct"] = 100 * q / total
-+
-+
- def summarize_trace(path):
-     calls, elapsed = Counter(), Counter()
-     seen = False
-@@ -78,15 +91,13 @@ def summarize_trace(path):
-         result[key + "_ms"] = elapsed[key] / 1000
-         if calls[key]:
-             result[key + "_avg_us"] = elapsed[key] / calls[key]
--    total = elapsed["quantize128"] + elapsed["gemm128"]
--    if total:
--        result["quantize128_pct"] = elapsed["quantize128"] * 100 / total
-+    linear_metrics(result)
-     return result
- 
- 
- def cached_trace(path, cache_dir, label):
-     stat = path.stat()
--    stamp = [1, stat.st_size, stat.st_mtime_ns, stat.st_ino]
-+    stamp = [CACHE_VERSION, stat.st_size, stat.st_mtime_ns, stat.st_ino]
-     key = hashlib.sha256(str(path).encode()).hexdigest()
-     cache = cache_dir / (key + ".json")
-     try:
-@@ -99,7 +110,7 @@ def cached_trace(path, cache_dir, label):
-     print(f"{label} reading {stat.st_size / 2**20:.1f} MiB compressed", flush=True)
-     metrics = summarize_trace(path)
-     current = path.stat()
--    if stamp != [1, current.st_size, current.st_mtime_ns, current.st_ino]:
-+    if stamp != [CACHE_VERSION, current.st_size, current.st_mtime_ns, current.st_ino]:
-         raise ValueError("Trace changed while reading")
-     try:
-         cache_dir.mkdir(exist_ok=True, parents=True)
-@@ -130,7 +141,10 @@ def case_kernels(root, row):
-     if good:
-         for key in KERNELS:
-             row["mean_" + key + "_ms"] = mean(r[key + "_ms"] for r in good)
--        q, g = row["mean_quantize128_ms"], row["mean_gemm128_ms"]
--        if q + g:
--            row["quantize128_pct"] = 100 * q / (q + g)
-+        linear_metrics(row, "mean_")
-+        for group, quant, gemm in LINEARS:
-+            row[group + "_ranks"] = sum(bool(r[quant + "_calls"] and r[gemm + "_calls"]) for r in good)
-+            expected = row["compute"] != "none" if group == "dit128" else row["vae_format"] == "triton-fp8"
-+            if expected and not row[group + "_ranks"]:
-+                row["notes"] = (row.get("notes", "") + f" | {group} 未匹配到量化和 GEMM，请检查 Trace").strip(" |")
-     return ranks
 diff --git a/report.py b/report.py
-index 10287608395b58b3dcf5fcd0b7fa244cdd90f5ff..7451af23e106863317df37c49b4cff4704850c4c 100644
 --- a/report.py
 +++ b/report.py
 @@ -119,7 +119,11 @@ def load_run(root):
@@ -535,39 +457,3 @@ index 10287608395b58b3dcf5fcd0b7fa244cdd90f5ff..7451af23e106863317df37c49b4cff47
              if label in known:
                  cases[label] = known[label]
              else:
-@@ -722,7 +726,9 @@ def case_detail(root, row, pairs, kernels=None):
-     if kernels:
-         html += table("逐卡量化与注意力内核", "仅计 operators Trace 中匹配名称的 GPU 内核。0 表示有 GPU 记录但未匹配，"
-                       "空值表示缺失或无法计算。Flex 按名称匹配，可同时包含 DiT 和 VAE。失败轮次仅供诊断。",
--                      kernels, [("rank","Rank"), ("status","Trace"), ("quantize128_pct","激活量化 %")] +
-+                      kernels, [("rank","Rank"), ("status","Trace"), ("dit128_total_ms","DiT 128 合计 ms"),
-+                                ("quantize128_pct","DiT 量化 %"), ("vae_fp8_total_ms","VAE Triton FP8 合计 ms"),
-+                                ("vae_fp8_quantize_pct","VAE 量化 %")] +
-                       [(key + suffix, label + unit) for key, label in KERNELS.items()
-                        for suffix, unit in (("_calls"," 次数"), ("_ms"," 累计 ms"), ("_avg_us"," 平均 μs"))])
-     reused = [dict(phase=p, source=row[p+"_reused_from"]) for p in PHASES if row.get(p+"_reused_from")]
-@@ -900,12 +906,18 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
-                 title = "BenchSeq · 配置和逐卡审计"
-                 extra.extend([("attention", "注意力"), ("storage_verified_ranks", "KV 格式确认卡数")])
-             if kernels:
--                page += table("Group 128 与 PixelUMM 内核耗时", "单位为 ms，按有效 Trace 卡数取每卡累计耗时的平均值。"
--                          "激活量化占比 = 量化 / (量化 + GEMM)。内核可能重叠，不能加总推算生成时间。"
--                          "逐卡次数、均值与失败原因见 Case 详情或 kernels.csv。",
--                          rows, ids + extra + [("vae_cpu","VAE 卸载"), ("operators","算子轮"),
--                          ("trace_ranks","有效卡数"), ("generated_fps","FPS"), ("quantize128_pct","激活量化 %")] +
--                          [("mean_" + key + "_ms", name) for key, name in KERNELS.items()])
-+                page += table("DiT Group128 与 VAE Triton FP8 内核耗时",
-+                              "单位为 ms，按有效 Trace 卡数取每卡累计时间的平均值。合计仅含激活量化和 GEMM。"
-+                              "命中卡数要求两种内核均出现。0 表示未匹配，空白表示无数据。"
-+                              "VAE 列只匹配 Triton FP8，不含 DeepGEMM 或 BF16。逐卡详情见 kernels.csv。",
-+                              rows, ids + [("compute","DiT"), ("vae_format","VAE"), ("operators","算子轮"),
-+                              ("trace_ranks","有效卡数"), ("dit128_ranks","DiT 命中卡"),
-+                              ("mean_quantize128_ms","DiT 量化"), ("mean_gemm128_ms","DiT GEMM"),
-+                              ("mean_dit128_total_ms","DiT 合计"), ("quantize128_pct","DiT 量化 %"),
-+                              ("vae_fp8_ranks","VAE 命中卡"), ("mean_vae_fp8_quantize_ms","VAE 量化"),
-+                              ("mean_vae_fp8_gemm_ms","VAE GEMM"), ("mean_vae_fp8_total_ms","VAE 合计"),
-+                              ("vae_fp8_quantize_pct","VAE 量化 %"), ("mean_kv_quant_ms","KV 量化"),
-+                              ("mean_kv_dequant_ms","KV 反量化"), ("mean_flex_ms","Flex")])
-         else:
-             title = "Bench3 · 量化与并行实验"
-             hint = ("精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"

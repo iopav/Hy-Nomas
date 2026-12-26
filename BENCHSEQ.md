@@ -9,7 +9,7 @@ python wait8.py -- python benchseq.py --from-run output/vae --short /data/short.
 python report.py output/seq_triton
 ```
 
-完整 HTML 的“DiT Group128 与 VAE Triton FP8 内核耗时”表列出两者的量化时间、矩阵乘法时间、合计和量化占比。按 Case 查看各卡调用次数、累计毫秒和单次平均微秒。快速报告跳过这些数据。列名和计时口径见 [逐卡报告](BENCHINT8VAE.md#逐卡报告)。
+完整 HTML 的“DiT 线性层”和“VAE 线性层”两张表列出两者的量化时间、矩阵乘法时间、合计和量化占比。按 Case 查看各卡调用次数、累计毫秒和单次平均微秒。快速报告跳过这些数据。列名和计时口径见 [逐卡报告](BENCHINT8VAE.md#逐卡报告)。
 
 ## 启动
 

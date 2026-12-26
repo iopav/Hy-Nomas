@@ -141,6 +141,11 @@ def case_kernels(root, row):
     if good:
         for key in KERNELS:
             row["mean_" + key + "_ms"] = mean(r[key + "_ms"] for r in good)
+            count = sum(r[key + "_calls"] for r in good)
+            row["sum_" + key + "_calls"] = count
+            row["pooled_" + key + "_avg_us"] = (
+                1000 * sum(r[key + "_ms"] for r in good) / count if count else None
+            )
         linear_metrics(row, "mean_")
         for group, quant, gemm in LINEARS:
             row[group + "_ranks"] = sum(bool(r[quant + "_calls"] and r[gemm + "_calls"]) for r in good)

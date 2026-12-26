@@ -1,6 +1,6 @@
 # PixelUMM Triton FP8 回退与恢复
 
-`hynomas-vae-fp8.patch` 是基于 `47f0f69` 的正向补丁。仓库已包含这份实现，卸载时使用 `-R`。它同时回退 VAE 后端、配置、BenchINT8VAE 和 BenchSeq 的后端选择、报告新增统计及相应实验文档。原有 DiT INT8 Group128、KV 和稀疏实现均保留。
+`hynomas-vae-fp8.patch` 是基于 `47f0f69` 的正向补丁。仓库已包含这份实现，卸载时使用 `-R`。它同时回退 VAE 后端、配置、BenchINT8VAE 和 BenchSeq 的后端选择、报告的后端选择及相应实验文档，保留新版报告的统计和展示功能。原有 DiT INT8 Group128、KV 和稀疏实现均保留。
 
 如果只想用原生 DeepGEMM 做对照，新建实验时加 `--fp8-backend deepgemm` 即可。回退代码不会解决旧版 DeepGEMM 在 SM120 上的 `Unknown recipe` 报错。
 

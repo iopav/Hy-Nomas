@@ -431,8 +431,52 @@ def comparisons(cases, rows):
                 pair.update(status="ok", speedup=ratio, fps_change_pct=(ratio - 1) * 100)
                 if all("peak_allocated_gib" in r for r in (a, b)):
                     pair["delta_gib"] = b["peak_allocated_gib"] - a["peak_allocated_gib"]
+            if isinstance(c, QuantCase) and any(getattr(c, key, None) != getattr(base, key, None)
+                                                for key in ("compute", "vae_format", "dit_precision", "kv_precision")):
+                add_quant_gains(pair, a, b)
             pairs.append(pair)
     return pairs
+
+
+def add_quant_gains(pair, a, b):
+    """Keep speed and module measurements separate, including partial runs."""
+    pair["module_status"] = "测速不可比"
+    if pair["status"] != "ok":
+        return
+    pair["saved_s"] = a["seconds"] - b["seconds"]
+    if "delta_gib" in pair:
+        pair["saved_gib"] = -pair["delta_gib"]
+    if a["modules"] != "ok" or b["modules"] != "ok":
+        pair["module_status"] = f'{a["modules"]} → {b["modules"]}'
+        return
+    missing = []
+    for key, label in (("dit_cache", "DiT"), ("vae", "VAE")):
+        before, after = a.get(key + "_s"), b.get(key + "_s")
+        if not before or not after:
+            missing.append(label)
+            continue
+        pair["baseline_" + key + "_s"] = before
+        pair["target_" + key + "_s"] = after
+        pair[key + "_speedup"] = before / after
+    pair["module_status"] = "缺少 " + "、".join(missing) + " 计时" if missing else "ok"
+
+
+def quant_table(pairs):
+    gains = [p for p in pairs if "module_status" in p]
+    if not gains:
+        return ""
+    columns = [("resolution","尺寸")] + ([("sequence","输入")] if "sequence" in gains[0] else [])
+    return table("量化收益对照",
+                 "基准 → 目标。端到端加速比 = 目标 FPS ÷ 基准 FPS，模块加速比 = 基准秒数 ÷ 目标秒数。"
+                 "大于 1 表示加速。节省时间和显存均按基准减目标，负值表示增加。"
+                 "端到端数据来自 speed。模块取 modules 轮各自最慢进程的 DiT 与缓存、VAE 与后处理独占耗时，"
+                 "反映模块整体变化，不能当作单个 GEMM 的加速比。缺测或不可比显示 —。",
+                 gains, columns + [("comparison","变量"), ("baseline","基准编号"), ("target","目标编号"),
+                 ("speedup","端到端 (×)"), ("dit_cache_speedup","DiT 与缓存 (×)"), ("vae_speedup","VAE 与后处理 (×)"),
+                 ("saved_s","节省时间 (s)"), ("saved_gib","节省显存 (GiB)"), ("status","测速可比性"),
+                 ("module_status","模块状态"), ("baseline_dit_cache_s","基准 DiT 与缓存 (s)"),
+                 ("target_dit_cache_s","目标 DiT 与缓存 (s)"), ("baseline_vae_s","基准 VAE 与后处理 (s)"),
+                 ("target_vae_s","目标 VAE 与后处理 (s)")])
 
 
 def sequence_gains(pairs):
@@ -664,7 +708,7 @@ def rank_details(folder, row, world):
                                      calls=stats.get("completed_calls", stats.get("completed_phases"))))
         options.append(f'<option value="{rank}"{" selected" if rank == default else ""}>Rank {rank}</option>')
         panels.append(f'<div data-rank="{rank}"{"" if rank == default else " hidden"}>'
-                      + rank_top(folder, rank, stages, comm.get(str(rank), {}), metrics) + "</div>")
+                      + f"<h3>Rank {rank}</h3>" + rank_top(folder, rank, stages, comm.get(str(rank), {}), metrics) + "</div>")
     html = ('<section class="ranking"><label>逐卡 Top 10　<select class="rank-select">'
             + "".join(options) + "</select></label>"
             "<p>默认选 modules 总时间最长的卡，缺失时选 Rank 0。条形长度相对本表第一名。"
@@ -712,6 +756,58 @@ def reuse_summary(row):
     return " · ".join(labels)
 
 
+KERNEL_LABELS = {
+    "quantize128": "DiT 激活动态量化 BF16 → INT8",
+    "gemm128": "DiT INT8 矩阵乘法与分组缩放",
+    "vae_fp8_quantize": "VAE 激活动态量化 BF16 → FP8",
+    "vae_fp8_gemm": "VAE FP8 矩阵乘法与分块缩放",
+    "kv_quant": "写入 KV 时量化为 INT8",
+    "kv_dequant": "读取 KV 时反量化",
+    "flex": "Flex Attention，可能同时包含 DiT 和 VAE",
+}
+
+
+def kernel_overview(rows, ids):
+    common = ids + [("compute","DiT 计算范围"), ("vae_format","VAE 后端"), ("operators","算子轮状态")]
+    html = ("<section><h2>如何读算子耗时</h2>"
+            "<p>每行对应一个 Case。先按卡累计 operators 轮生成一条样本的 GPU 时间，再对有可用 Trace 的卡取平均。"
+            "某卡未分到解码窗口时，仍会以 0 参与内核平均。缺少部分卡时请查看逐卡详情，失败轮次仅供排查。</p>"
+            "<p>1 秒 = 1,000 毫秒 (ms) = 1,000,000 微秒 (μs)。0 表示未匹配到内核或耗时为零，"
+            "— 表示缺数据或不适用。内核可重叠，累计时间不能直接当作生成延迟。端到端收益请看 speed 的 FPS。</p></section>")
+    html += table("DiT 线性层",
+                  "W 指权重，A 指激活。none 用 W8A16，先将 INT8 权重反量化到 BF16，再做 BF16 线性计算。"
+                  "这两步使用通用内核，当前表无法单独计时。W8A8 列为 0 时，DiT 仍有计算开销。"
+                  "Group128 将输入激活每 128 个元素分一组量化，"
+                  "再做 INT8 矩阵乘法（GEMM）并融合缩放。W8A8 合计 = 激活量化 + INT8 GEMM。"
+                  "量化占比 = 激活量化 ÷ W8A8 合计，不代表整个 DiT 的时间占比。",
+                  rows, common + [
+                      ("mean_quantize128_ms","激活量化 (ms)"), ("mean_gemm128_ms","INT8 GEMM (ms)"),
+                      ("mean_dit128_total_ms","W8A8 合计 (ms)"), ("quantize128_pct","激活量化占比 (%)")])
+    if any("_pixelumm-" in r["case"] for r in rows):
+        html += table("VAE 线性层",
+                      "Triton 将激活按行每 128 个元素量化，使用原始 128×128 分块权重做 FP8 矩阵乘法。"
+                      "FP8 合计 = 激活量化 + FP8 GEMM。量化占比 = 激活量化 ÷ FP8 合计。"
+                      "只统计 MLP 和 Q/O 投影，不含 K/V、注意力或完整解码过程。Triton 列不统计 DeepGEMM 或 BF16 基线。",
+                      rows, common + [
+                          ("mean_vae_fp8_quantize_ms","激活量化 (ms)"), ("mean_vae_fp8_gemm_ms","Triton FP8 GEMM (ms)"),
+                          ("mean_vae_fp8_total_ms","FP8 合计 (ms)"), ("vae_fp8_quantize_pct","激活量化占比 (%)")])
+    html += table("KV 缓存与注意力",
+                  "KV 写入量化是把键和值压缩后写入 INT8 缓存，读取反量化是取出后恢复计算精度。"
+                  "Flex 按内核名称匹配，可能同时包含 DiT 和 VAE。三列独立统计，均不计入上面的线性层合计。",
+                  rows, common + [("kv_precision","KV 存储"), ("mean_kv_quant_ms","写入量化 (ms)"),
+                                  ("mean_kv_dequant_ms","读取反量化 (ms)"), ("mean_flex_ms","Flex Attention (ms)")])
+    stats = [dict(id=r["id"], resolution=r["resolution"], sequence=r.get("sequence"), name=name,
+                  calls=r.get("sum_"+key+"_calls"), ms=r.get("mean_"+key+"_ms"),
+                  us=r.get("pooled_"+key+"_avg_us"))
+             for r in rows for key, name in KERNELS.items() if r.get("sum_"+key+"_calls")]
+    if stats:
+        html += table("各算子调用统计", "只列出有调用的内核。总次数为有记录的各卡调用次数之和。"
+                      "每卡累计均值 = 各卡累计耗时之和 ÷ 有记录的卡数。单次均值 = 各卡累计耗时之和 ÷ 总次数。",
+                      stats, ids + [("name","内核名称"), ("calls","总次数 (次)"),
+                                    ("ms","每卡累计均值 (ms)"), ("us","单次均值 (μs)")])
+    return html
+
+
 def case_detail(root, row, pairs, kernels=None):
     folder = root / row["case"]
     world = row["sp"] * row["tp"]
@@ -723,14 +819,21 @@ def case_detail(root, row, pairs, kernels=None):
                                   for k, label in cards) + "</header>"
     html += table("运行状态", "目录 " + escape(row["case"]), [row],
                   [("speed", "测速"), ("modules", "模块"), ("operators", "算子与通信"), ("notes", "诊断")])
+    related = [p for p in pairs if row["case"] in (p["baseline_case"], p["target_case"])]
+    html += quant_table(related)
     if kernels:
-        html += table("逐卡量化与注意力内核", "仅计 operators Trace 中匹配名称的 GPU 内核。0 表示有 GPU 记录但未匹配，"
-                      "空值表示缺失或无法计算。Flex 按名称匹配，可同时包含 DiT 和 VAE。失败轮次仅供诊断。",
-                      kernels, [("rank","Rank"), ("status","Trace"), ("dit128_total_ms","DiT 128 合计 ms"),
-                                ("quantize128_pct","DiT 量化 %"), ("vae_fp8_total_ms","VAE Triton FP8 合计 ms"),
-                                ("vae_fp8_quantize_pct","VAE 量化 %")] +
-                      [(key + suffix, label + unit) for key, label in KERNELS.items()
-                       for suffix, unit in (("_calls"," 次数"), ("_ms"," 累计 ms"), ("_avg_us"," 平均 μs"))])
+        html += table("逐卡线性层汇总", "Rank 是 GPU 进程编号。每项合计只包含该路径的激活量化和矩阵乘法。"
+                      "占比是激活量化耗时除以对应合计，分母为零时留空。",
+                      kernels, [("rank","Rank"), ("status","Trace 状态"), ("dit128_total_ms","DiT W8A8 合计 (ms)"),
+                                ("quantize128_pct","DiT 激活量化占比 (%)"), ("vae_fp8_total_ms","VAE Triton FP8 合计 (ms)"),
+                                ("vae_fp8_quantize_pct","VAE 激活量化占比 (%)")])
+        details = [dict(rank=r["rank"], name=label, meaning=KERNEL_LABELS[key],
+                        calls=r.get(key+"_calls"), ms=r.get(key+"_ms"), us=r.get(key+"_avg_us"))
+                   for r in kernels if r["status"] == "ok" for key, label in KERNELS.items()]
+        html += table("逐卡内核明细", "调用次数是此卡在算子轮中的内核启动次数。累计为所有调用的 GPU 时间之和，"
+                      "单次平均 = 累计毫秒 × 1,000 ÷ 调用次数。0 次表示没有匹配，不能据此判断其他后端耗时。",
+                      details, [("rank","Rank"), ("name","内核名称"), ("meaning","含义"), ("calls","调用次数 (次)"),
+                                ("ms","累计 (ms)"), ("us","单次平均 (μs)")])
     reused = [dict(phase=p, source=row[p+"_reused_from"]) for p in PHASES if row.get(p+"_reused_from")]
     if reused:
         html += table("旧结果来源", "这些轮次复用已有测量，未重新推理。", reused,
@@ -765,8 +868,8 @@ def case_detail(root, row, pairs, kernels=None):
           ("exclusive_s","独占 s"), ("exclusive_pct","独占 %"), ("rank_total_s","样本 s"),
           ("rank_peak_allocated_gib","峰值 GiB")]),
         ("operators", "communication.csv", "逐卡 GPU 通信", "时间单位为毫秒。SP 发送量不覆盖 TP。仅通信时间不等于可消除的延迟。",
-         [("rank","Rank"), ("kernel_union_ms","忙碌"), ("nccl_kernel_count","NCCL 次数"), ("nccl_union_ms","NCCL"),
-          ("overlap_other_kernels_ms","重叠"), ("nccl_only_ms","仅通信"), ("nccl_pct_kernel_busy","忙碌占比 %"),
+         [("rank","Rank"), ("kernel_union_ms","忙碌 (ms)"), ("nccl_kernel_count","NCCL 次数"), ("nccl_union_ms","NCCL (ms)"),
+          ("overlap_other_kernels_ms","重叠 (ms)"), ("nccl_only_ms","仅通信 (ms)"), ("nccl_pct_kernel_busy","忙碌占比 %"),
           ("sp_all_to_all_calls","SP 次数"), ("sp_all_to_all_send_bytes","SP 发送字节")])]
     for phase, name, title, hint, columns in sections:
         data, warning = detail_csv(folder / phase / name, [columns[0][0], columns[1][0]])
@@ -783,15 +886,14 @@ def case_detail(root, row, pairs, kernels=None):
                     except ValueError:
                         item[key] = None
         html += table(title, hint, data, columns, peak_q=row.get("max_q_slots"))
-    related = [p for p in pairs if row["case"] in (p["baseline_case"], p["target_case"])]
     html += table("本组参与的对照", "加速比 = 目标 FPS ÷ 基准 FPS，显存差 = 目标减基准。",
                   related, [("comparison","变量"), ("baseline","基准"), ("target","目标"),
-                            ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比"),
+                            ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比 (×)"),
                             ("delta_gib","显存差 GiB"), ("status","可比性")])
     return html
 
 
-def render(root, rows, pairs, warnings, kernels=None):
+def render(root, rows, pairs, warnings, kernels=None, *, case_dir=None):
     ids = [("id", "编号"), ("resolution", "请求尺寸")]
     sequence_run = "sequence" in rows[0]
     if sequence_run:
@@ -823,7 +925,7 @@ def render(root, rows, pairs, warnings, kernels=None):
                            + r["config"] + f' · 历史 {r["history"]}')
             if r["past_frames"] is not None:
                 r["config"] += f' / {r["past_frames"]} 帧'
-            if r["gamma"] is not None:
+            if r["history"] == "temporal_context" and r["gamma"] is not None:
                 r["config"] += f' / γ={r["gamma"]}'
             if "compute" in r:
                 mode = "W8A16 (none)" if r["compute"] == "none" else f'W8A8 ({r["compute"]})'
@@ -857,6 +959,7 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
 .ranking select{margin:8px 0}.ranking details{margin-top:10px}
 @media(max-width:650px){nav select{flex-basis:100%}article{min-width:100px}strong{font-size:21px}section{padding:12px}}
 </style><body><h1>Hy-Nomas · 离线推理实验</h1>"""
+    header = page
     choices = "".join(f'<option value="case-{i}">#{r["id"]} · {r["resolution"]} · {escape(r["config"])}'
                       f' · 测速 {display(r["speed"])}</option>' for i, r in enumerate(rows))
     page += ('<nav><label for="case-select">选择 Case</label><select id="case-select">'
@@ -868,6 +971,7 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
              f'<header>{"".join(cards)}</header>')
     page += "".join(f'<p class="warn">{escape(w)}</p>' for w in dict.fromkeys(warnings))
     page += f'<label>表格按请求尺寸筛选 <select id="res"><option value="">全部</option>{options}</select></label>'
+    page += quant_table(pairs)
     if sequence_run:
         page += table("BenchSeq · 长短输入的加速收益",
                       "每行列出基准配置。加速比为同一输入下目标 FPS ÷ 基准 FPS，大于 1 表示加速。"
@@ -875,13 +979,13 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
                       sequence_gains(pairs),
                       [("comparison","变化"), ("compute","基准计算"), ("kv","基准 KV"), ("attention","基准注意力")] +
                       [(seq + "_" + key, label + title) for seq, label in (("short","短"), ("long","长"))
-                       for key, title in (("ids","编号"), ("speedup","加速比"), ("delta_gib","显存差 GiB"), ("status","状态"))])
+                       for key, title in (("ids","编号"), ("speedup","加速比 (×)"), ("delta_gib","显存差 GiB"), ("status","状态"))])
         page += table("实测序列长度与生成速度",
                       "short 和 long 是输入标签。文本和视频 Token 按段求和，最大有效 Q 是单段有效文本加视频 Token。"
                       "最大 Q 和 KV 槽位包含预留空间。不同输入间的差异也可能来自内容、段数或时长。",
                       rows, ids + [("compute","计算"), ("kv_precision","KV"), ("attention","注意力"),
                       ("sparse_ranks","稀疏调用卡数"), ("speed","测速"), ("generated_fps","FPS"),
-                      ("realtime_ratio","实时倍率"), ("seconds","秒"), ("frames","帧数"), ("segments","段数"),
+                      ("realtime_ratio","实时倍率 (×)"), ("seconds","秒"), ("frames","帧数"), ("segments","段数"),
                       ("segment_latents","段长"), ("text_tokens","有效文本 Token"), ("video_tokens","视频 Token"),
                       ("max_valid_q","最大有效 Q"), ("max_q_slots","最大 Q 槽位"), ("max_kv_slots","最大 KV 槽位")])
     if "rollout" in rows[0]:
@@ -906,25 +1010,21 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
                 title = "BenchSeq · 配置和逐卡审计"
                 extra.extend([("attention", "注意力"), ("storage_verified_ranks", "KV 格式确认卡数")])
             if kernels:
-                page += table("DiT Group128 与 VAE Triton FP8 内核耗时",
-                              "单位为 ms，按有效 Trace 卡数取每卡累计时间的平均值。合计仅含激活量化和 GEMM。"
-                              "命中卡数要求两种内核均出现。0 表示未匹配，空白表示无数据。"
-                              "VAE 列只匹配 Triton FP8，不含 DeepGEMM 或 BF16。逐卡详情见 kernels.csv。",
-                              rows, ids + [("compute","DiT"), ("vae_format","VAE"), ("operators","算子轮"),
-                              ("trace_ranks","有效卡数"), ("dit128_ranks","DiT 命中卡"),
-                              ("mean_quantize128_ms","DiT 量化"), ("mean_gemm128_ms","DiT GEMM"),
-                              ("mean_dit128_total_ms","DiT 合计"), ("quantize128_pct","DiT 量化 %"),
-                              ("vae_fp8_ranks","VAE 命中卡"), ("mean_vae_fp8_quantize_ms","VAE 量化"),
-                              ("mean_vae_fp8_gemm_ms","VAE GEMM"), ("mean_vae_fp8_total_ms","VAE 合计"),
-                              ("vae_fp8_quantize_pct","VAE 量化 %"), ("mean_kv_quant_ms","KV 量化"),
-                              ("mean_kv_dequant_ms","KV 反量化"), ("mean_flex_ms","Flex")])
+                page += kernel_overview(rows, ids)
         else:
             title = "Bench3 · 量化与并行实验"
             hint = ("精度列为请求的存储格式，DiT 线性层与 Attention 仍用 BF16 计算。"
                     "用卡数为 SP × TP。TP 仅使用 BF16 权重。审计卡数来自实际 INT8 KV 记录，缺失值不代表零。")
             extra = []
-        page += table(title, hint, rows, ids + extra + [("sp","SP"), ("tp","TP"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
-                                   ("past_frames","帧预算"), ("gamma","γ"), ("history_verified_ranks","策略确认卡数"),
+        gamma = []
+        if any(r["history"] == "temporal_context" for r in rows):
+            gamma = [("gamma","采样指数 γ（无量纲）")]
+            hint += " γ 仅用于 temporal_context。1 为均匀采样，大于 1 偏向近期，0 到 1 之间偏向早期。"
+        hint += (" SP、TP 分别是序列和张量并行度。帧预算按 latent 帧计，recent 按对应的 Token 容量保留最近历史。"
+                 "文本和 VAE 卸载开关中，1 表示启用。DiT 的 phase、decode、off 分别表示分阶段卸载、解码时卸载、关闭。"
+                 "确认卡数来自逐卡审计。CPU 归档是历史采样占用，单卡最大 KV 存储取各卡缓存占用最大值。")
+        page += table(title, hint, rows, ids + extra + [("sp","SP（卡）"), ("tp","TP（卡）"), ("dit_precision","DiT 权重"), ("kv_precision","KV"), ("history","历史策略"),
+                                   ("past_frames","预算（latent 帧）"), *gamma, ("history_verified_ranks","策略确认卡数"),
                                    ("cpu_archive_gib_sum","CPU 归档合计 GiB"), ("stream","流式"),
                                    ("text_cpu","文本卸载"), ("dit_cpu","DiT 卸载"), ("vae_cpu","VAE 卸载"),
                                    ("reuse_sources","复用来源文件夹"), ("speed","测速"), ("generated_fps","FPS"),
@@ -938,7 +1038,7 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
     page += table("01　生成速度与显存", hint,
                   sorted(rows, key=lambda r: (-r["height"], -r.get("generated_fps", 0))),
                   ids + [("config","配置"), ("speed","测速"), ("actual_hw","实际尺寸"), ("generated_fps","FPS"),
-                         ("realtime_ratio","实时倍率"), ("peak_allocated_gib","峰值 GiB"), ("seconds","秒"),
+                         ("realtime_ratio","实时倍率 (×)"), ("peak_allocated_gib","峰值 GiB"), ("seconds","秒"),
                          *decode,
                          ("max_q_slots","最大 Q"), ("max_kv_slots","最大 KV")])
     page += table("02　需要核查的轮次", "无记录可能是仅测速或尚未启动。未完成可能仍在运行。错误分类来自日志末尾和汇总信息，请核对 实验名/轮次/run.log。",
@@ -946,39 +1046,61 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
     page += table("03　成对比较", "加速比为目标 FPS ÷ 基准 FPS，显存差为目标减基准。负显存差表示节省显存。仅使用成功且输入签名匹配的 speed。",
                   pairs, ([("sequence","输入")] if sequence_run else []) +
                          [("resolution","尺寸"), ("comparison","变量"), ("baseline","基准"), ("target","目标"),
-                          ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比"),
+                          ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比 (×)"),
                           ("fps_change_pct","FPS 变化 %"), ("delta_gib","显存差 GiB"), ("status","可比性")])
     page += table("04　各组最慢进程的模块耗时", "单位为秒。按 modules 总耗时选卡，展示该卡扣除嵌套阶段的耗时。流式解码可能绕过 VAE 计时。未归因包含采集开销。",
                   [r for r in rows if r["modules"] == "ok"], ids + [("module_rank","Rank"), ("module_total_s","总秒数"),
-                  ("top_stage","最大分组"), ("top_pct","占比 %")] + [(k+"_s", v) for k,v in LABELS.items()])
+                  ("top_stage","最大分组"), ("top_pct","占比 %")] + [(k+"_s", v + " (s)") for k,v in LABELS.items()])
     page += table("05　GPU 通信", "前四项按卡平均，时间为毫秒。仅通信时间不能直接视为可消除的延迟。SP 逻辑发送量不覆盖 TP。",
-                  [r for r in rows if r["operators"] == "ok"], ids + [("avg_nccl_union_ms","NCCL"),
-                  ("avg_overlap_other_kernels_ms","重叠"), ("avg_nccl_only_ms","仅通信"), ("avg_nccl_pct_kernel_busy","忙碌占比 %"),
-                  ("nccl_only_max_ms","最大仅通信"), ("nccl_rank","对应 Rank"), ("avg_sp_send_gib","每卡 SP 发送 GiB")])
+                  [r for r in rows if r["operators"] == "ok"], ids + [("avg_nccl_union_ms","NCCL (ms)"),
+                  ("avg_overlap_other_kernels_ms","重叠 (ms)"), ("avg_nccl_only_ms","仅通信 (ms)"), ("avg_nccl_pct_kernel_busy","忙碌占比 %"),
+                  ("nccl_only_max_ms","最大仅通信 (ms)"), ("nccl_rank","对应 Rank"), ("avg_sp_send_gib","每卡 SP 发送 GiB")])
+    filenames = [f'case-{r["id"]}.html' if str(r["id"]).isdigit() else f'unknown-{i}.html'
+                 for i, r in enumerate(rows)]
+    if case_dir:
+        links = "".join(f'<li><a href="cases/{name}">#{r["id"]} · {r["resolution"]} · {escape(r["config"])}</a></li>'
+                        for name, r in zip(filenames, rows))
+        page = page.replace('<main id="overview">', '<details><summary>直接打开单个 Case（独立 HTML）</summary>'
+                            f'<ul>{links}</ul></details><main id="overview">', 1)
     page += '</main><main id="detail" hidden></main>'
-    page += "".join(f'<template id="case-{i}">{case_detail(root, r, pairs, (kernels or {}).get(r["case"]))}</template>'
-                    for i, r in enumerate(rows))
-    return page + """<script>
+    rank_script = """<script>
+    document.addEventListener('change', function(event) {
+        if (!event.target.matches('.rank-select')) return;
+        const panels = event.target.closest('.ranking').querySelectorAll('[data-rank]');
+        for (const panel of panels) panel.hidden = panel.dataset.rank !== event.target.value;
+    });
+    </script>"""
+    templates = []
+    for i, r in enumerate(rows):
+        body = case_detail(root, r, pairs, (kernels or {}).get(r["case"]))
+        if case_dir:
+            nav = '<nav><a href="../index.html">返回概览</a>'
+            if i:
+                nav += f'<a href="{filenames[i-1]}">上一组</a>'
+            if i + 1 < len(rows):
+                nav += f'<a href="{filenames[i+1]}">下一组</a>'
+            standalone = (header + nav + '</nav><main id="detail">' + body + '</main>'
+                          '<noscript><style>[data-rank][hidden]{display:block}.rank-select{display:none}</style></noscript>'
+                          + rank_script + '</body></html>')
+            (case_dir / filenames[i]).write_text(standalone, encoding="utf-8")
+        templates.append(f'<template id="case-{i}">{body}</template>')
+    return page + "".join(templates) + rank_script + """<script>
     const byId = id => document.getElementById(id);
     const picker = byId('case-select'), detail = byId('detail');
     function show(index) {
+        if (index < 0 || index >= picker.options.length) index = 0;
+        const source = index && byId(picker.options[index].value);
+        if (index && !source) return;
         picker.selectedIndex = index;
+        detail.textContent = '';
+        if (index) detail.appendChild(source.content.cloneNode(true));
         byId('overview').hidden = index !== 0;
         detail.hidden = index === 0;
-        detail.replaceChildren();
-        if (index) detail.append(byId(picker.value).content.cloneNode(true));
         byId('home').disabled = !index;
         byId('prev').disabled = index <= 1;
         byId('next').disabled = index === picker.options.length - 1;
     }
     picker.onchange = () => show(picker.selectedIndex);
-    detail.addEventListener('change', event => {
-        if (event.target.matches('.rank-select')) {
-            detail.querySelectorAll('[data-rank]').forEach(panel => {
-                panel.hidden = panel.dataset.rank !== event.target.value;
-            });
-        }
-    });
     byId('prev').onclick = () => show(picker.selectedIndex - 1);
     byId('next').onclick = () => show(picker.selectedIndex + 1);
     byId('home').onclick = () => show(0);
@@ -1024,8 +1146,16 @@ def export(root, *, fast=False):
 
 
 def write_report(root, output, rows, pairs, warnings, kernels):
-    page = render(root, rows, pairs, warnings, kernels)
+    case_dir = output / "cases"
+    case_dir.mkdir(exist_ok=True)
+    page = render(root, rows, pairs, warnings, kernels, case_dir=case_dir)
     extra_tables = []
+    gains = [p for p in pairs if "module_status" in p]
+    if gains:
+        extra_tables.append(("quant_gains.csv", gains, ["comparison", "resolution", "baseline", "target",
+                             "speedup", "dit_cache_speedup", "vae_speedup", "saved_s", "saved_gib",
+                             "status", "module_status", "baseline_dit_cache_s", "target_dit_cache_s",
+                             "baseline_vae_s", "target_vae_s"]))
     if "sequence" in rows[0]:
         extra_tables.append(("sequence_gains.csv", sequence_gains(pairs),
                              ["comparison", "compute", "kv", "attention", "short_ids", "short_speedup",

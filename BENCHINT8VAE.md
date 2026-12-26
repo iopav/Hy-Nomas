@@ -30,7 +30,11 @@ python report.py output/vae_triton --fast  # 跳过 Trace，不含内核耗时
 
 ## 逐卡报告
 
-原 BenchINT8 和新 BenchINT8VAE 均可导出。BenchINT8 的 `report/kernels.csv` 每个 Case 每卡一行，读取 operators 下的 `sample.rank*.chrome_trace.json.gz`。HTML 总览给出有效卡数和每卡平均累计时间，详情给出各卡的调用次数、累计毫秒、单次平均微秒。Trace 缺失或损坏时耗时留空。有有效 GPU 记录但未匹配到名称时计数为零。未成功轮次的残留 Trace 仅供排查，比较性能时筛选 operators 为 ok 且 8 卡均有效的实验。
+在 `report/index.html` 选择 Case 或直接打开 `report/cases/case-2.html`（2 替换为实验编号）。只下载总览文件也可以用下拉框切换，使用独立页面链接时需一起下载 `cases/`。快速报告在 `report/quick/`，包含相同的收益表和独立页面，省略 GPU Trace 内核统计。
+
+“量化收益对照”对应 `quant_gains.csv`。端到端加速比按目标 FPS 除以基准 FPS 计算。DiT 与缓存、VAE 与后处理的加速比分别取基准模块耗时除以目标模块耗时，按 modules 轮各自总耗时最长的 Rank 统计，不能等同于单个算子的加速比。节省时间和峰值显存按基准减目标计算，正数表示节省，与 `comparisons.csv` 中的显存差符号相反。测速不可比时收益留空，模块缺失时仍保留可比的测速收益。
+
+原 BenchINT8 和新 BenchINT8VAE 均可导出。BenchINT8 的 `report/kernels.csv` 每个 Case 每卡一行，读取 operators 下的 `sample.rank*.chrome_trace.json.gz`。HTML 总览按 DiT、VAE、KV 与注意力分别给出每卡平均累计时间，卡数诊断保留在 CSV 中，详情给出各卡的调用次数、累计毫秒、单次平均微秒。Trace 缺失或损坏时耗时留空。有有效 GPU 记录但未匹配到名称时计数为零。未成功轮次的残留 Trace 仅供排查，比较性能时筛选 operators 为 ok 且 8 卡均有效的实验。
 
 | Trace 名称 | 统计内容 |
 |---|---|
