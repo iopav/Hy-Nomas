@@ -504,7 +504,7 @@ def display(value):
     return escape(str(value))
 
 
-def table(title, subtitle, rows, columns, *, peak_q=None):
+def table(title, subtitle, rows, columns, *, peak_q=None, signed=(), best=None):
     head = "".join(f"<th>{label}</th>" for _, label in columns)
     body = []
     for row in rows:
@@ -520,11 +520,112 @@ def table(title, subtitle, rows, columns, *, peak_q=None):
                 style = "note"
             elif field == "q_slots" and peak_q and value == str(peak_q):
                 style = "peak"
-            cells.append(f'<td class="{style}">{display(value)}</td>')
+            shown = display(value)
+            if field in signed and value is not None:
+                rounded = round(value, 2)
+                style = "good" if rounded > 0 else "warn" if rounded < 0 else ""
+                shown = f"{rounded:+.2f}" if rounded else "0.00"
+                if field == "fps_change_pct":
+                    shown += "%"
+            elif best and value is not None and best.get(field) == value:
+                style = "peak"
+            cells.append(f'<td class="{style}">{shown}</td>')
         body.append(f'<tr data-res="{display(row.get("resolution"))}">' + "".join(cells) + "</tr>")
     return (f"<section><h2>{title}</h2><p>{subtitle}</p>" +
             (f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
              if body else "<p>没有符合条件的记录。</p>") + "</section>")
+
+
+VAE_CONTEXT = [("tile", "Tile"), ("history", "历史策略"), ("past_frames", "历史帧预算"), ("gamma", "γ")]
+VAE_AXES = [("dit_mode", "DiT 计算"), ("decoder", "VAE 精度"), ("offload", "VAE 卸载")]
+
+
+def vae_views(rows):
+    """Keep presentation labels separate from the CSV fields."""
+    views = {}
+    for r in rows:
+        mode = "W8A16" if r["compute"] == "none" else "W8A8"
+        decoder = {"triton-fp8": "Triton FP8", "deepgemm-fp8": "DeepGEMM FP8", "bf16": "BF16"}[r["vae_format"]]
+        offload = "开" if r["vae_cpu"] else "关"
+        context = f'{mode} · {decoder} · VAE 卸载{offload}'
+        config = (f'{context} · 权重 {r["dit_precision"].upper()} / KV {r["kv_precision"].upper()}'
+                  f' · SP{r["sp"]}/TP{r["tp"]} · 整段 · 文本卸载开 · DiT 卸载关')
+        config += "".join(f" · {label} {r[k]}" for k, label in VAE_CONTEXT if r.get(k) is not None)
+        views[r["case"]] = dict(r, dit_mode=mode, decoder=decoder,
+                                offload=offload, config=config, reuse_sources=reuse_summary(r))
+    return views
+
+
+def vae_comparisons(views, pairs, axes):
+    groups = {}
+    for p in pairs:
+        a, b = views[p["baseline_case"]], views[p["target_case"]]
+        changed = [(k, label) for k, label in axes if a[k] != b[k]]
+        title = " · ".join(f"{label}　{a[k]} → {b[k]}" for k, label in changed)
+        item = dict(a, ids=f'#{a["id"]} → #{b["id"]}', status=p["status"],
+                    fps_change_pct=p.get("fps_change_pct"))
+        if p["status"] == "ok":
+            item["fps_pair"] = f'{p["baseline_fps"]:.2f} → {p["target_fps"]:.2f}'
+            item["saved_s"] = a["seconds"] - b["seconds"]
+            if "delta_gib" in p:
+                item["saved_gib"] = -p["delta_gib"]
+            for field in ("dit_cache_s", "vae_s"):
+                if all(r["modules"] == "ok" and r.get(field) for r in (a, b)):
+                    item["saved_" + field] = a[field] - b[field]
+        groups.setdefault((title, tuple(changed)), []).append(item)
+
+    if not groups:
+        return ""
+    html = ('<p style="margin-top:18px">编号和 FPS 均按基准 → 目标排列。FPS 变化相对基准计算，节省量按基准减目标计算。'
+            '绿色正值表示改善，橙色负值表示退步。模块耗时取自独立的 modules 轮，不能相加推算总耗时。— 表示缺失或不可比。</p>')
+    for (title, changed), items in groups.items():
+        cols = [("ids", "编号")] + [axis for axis in axes if axis not in changed]
+        cols += [("fps_pair", "FPS"), ("fps_change_pct", "FPS 变化"), ("saved_s", "省时 s"),
+                 ("saved_gib", "省显存 GiB")]
+        for key, label in (("saved_dit_cache_s", "DiT 与缓存省时 s"), ("saved_vae_s", "VAE 与后处理省时 s")):
+            if any(key in item for item in items):
+                cols.append((key, label))
+        if any(item["status"] != "ok" for item in items):
+            cols.append(("status", "可比性"))
+        html += table(escape(title), "", items, cols,
+                      signed=("fps_change_pct", "saved_s", "saved_gib", "saved_dit_cache_s", "saved_vae_s"))
+    return html
+
+
+def vae_overview(views, pairs, kernels, axes):
+    rows = list(views.values())
+    r = rows[0]
+    fixed = [r["resolution"].replace("x", "×"), f'SP{r["sp"]}/TP{r["tp"]}', "整段解码",
+             f'DiT 权重 {r["dit_precision"].upper()}', f'KV {r["kv_precision"].upper()}',
+             "文本卸载开", "DiT 卸载关"]
+    for key, label in VAE_CONTEXT:
+        if (key, label) not in axes and r.get(key) is not None:
+            fixed.append(f"{label} {r[key]}")
+    good = [item for item in rows if item["speed"] == "ok"]
+    best = {k: fn((item[k] for item in good if k in item), default=None)
+            for k, fn in (("generated_fps", max), ("peak_allocated_gib", min))}
+    ids = [("id", "编号")] + axes
+    cols = ids + [("generated_fps", "FPS"), ("seconds", "总耗时 s"), ("peak_allocated_gib", "峰值显存 GiB")]
+    for key, label in (("dit_cache_s", "DiT 与缓存 s"), ("vae_s", "VAE 与后处理 s")):
+        if any(key in item for item in rows):
+            cols.append((key, label))
+    if len(good) < len(rows):
+        cols.append(("speed", "测速"))
+    if any(item.get("actual_hw") and item["actual_hw"] != item["resolution"] for item in rows):
+        cols.insert(1, ("actual_hw", "实测尺寸"))
+    html = table("BenchINT8VAE · 实验总表", "共同条件　" + escape(" · ".join(fixed)) +
+                 "<br>VAE 卸载指 CPU 卸载，关闭时仍执行解码。W8A8 覆盖所有支持的量化线性层。"
+                 "高亮为最高 FPS 和最低峰值显存。模块耗时取自 modules 轮总耗时最长的卡。", rows, cols, best=best)
+    html += vae_comparisons(views, pairs, axes)
+    html += '<details><summary>测速明细、缓存审计与复用来源</summary>'
+    html += table("补充指标", "首帧从 AR 开始计时。", rows, ids + [
+        ("first_frame_ar_s", "首帧 s"), ("blocking_decode_s", "阻塞解码 s"), ("max_q_slots", "最大 Q"),
+        ("max_kv_slots", "最大 KV"), ("history_verified_ranks", "历史确认卡数"),
+        ("kv_int8_verified_ranks", "INT8 KV 确认卡数"), ("max_gpu_kv_storage_gib", "单卡最大 KV GiB"),
+        ("cpu_archive_gib_sum", "CPU 归档 GiB"), ("reuse_sources", "复用来源")]) + "</details>"
+    if kernels:
+        html += '<details><summary>GPU 内核耗时与调用统计</summary>' + kernel_overview(rows, ids) + "</details>"
+    return html
 
 
 def detail_csv(path, required):
@@ -768,7 +869,10 @@ KERNEL_LABELS = {
 
 
 def kernel_overview(rows, ids):
-    common = ids + [("compute","DiT 计算范围"), ("vae_format","VAE 后端"), ("operators","算子轮状态")]
+    common = list(ids)
+    if "dit_mode" not in rows[0]:
+        common += [("compute","DiT 计算范围"), ("vae_format","VAE 后端")]
+    common.append(("operators","算子轮状态"))
     html = ("<section><h2>如何读算子耗时</h2>"
             "<p>每行对应一个 Case。先按卡累计 operators 轮生成一条样本的 GPU 时间，再对有可用 Trace 的卡取平均。"
             "某卡未分到解码窗口时，仍会以 0 参与内核平均。缺少部分卡时请查看逐卡详情，失败轮次仅供排查。</p>"
@@ -796,7 +900,7 @@ def kernel_overview(rows, ids):
                   "Flex 按内核名称匹配，可能同时包含 DiT 和 VAE。三列独立统计，均不计入上面的线性层合计。",
                   rows, common + [("kv_precision","KV 存储"), ("mean_kv_quant_ms","写入量化 (ms)"),
                                   ("mean_kv_dequant_ms","读取反量化 (ms)"), ("mean_flex_ms","Flex Attention (ms)")])
-    stats = [dict(id=r["id"], resolution=r["resolution"], sequence=r.get("sequence"), name=name,
+    stats = [dict({k: r.get(k) for k, _ in ids}, resolution=r["resolution"], name=name,
                   calls=r.get("sum_"+key+"_calls"), ms=r.get("mean_"+key+"_ms"),
                   us=r.get("pooled_"+key+"_avg_us"))
              for r in rows for key, name in KERNELS.items() if r.get("sum_"+key+"_calls")]
@@ -808,19 +912,21 @@ def kernel_overview(rows, ids):
     return html
 
 
-def case_detail(root, row, pairs, kernels=None):
+def case_detail(root, row, pairs, kernels=None, *, views=None, axes=None):
     folder = root / row["case"]
     world = row["sp"] * row["tp"]
     cards = [("generated_fps", "生成 FPS"), ("realtime_ratio", "实时倍率"),
              ("peak_allocated_gib", "峰值显存 GiB"), ("max_q_slots", "最大 Q 位置"),
              ("max_kv_slots", "最大 KV 位置")]
+    if views:
+        cards[1] = ("seconds", "总耗时 s")
     html = f'<h2>#{row["id"]}　{row["resolution"]} · {escape(row["config"])}</h2>'
     html += "<header>" + "".join(f"<article>{label}<strong>{display(row.get(k))}</strong></article>"
                                   for k, label in cards) + "</header>"
     html += table("运行状态", "目录 " + escape(row["case"]), [row],
                   [("speed", "测速"), ("modules", "模块"), ("operators", "算子与通信"), ("notes", "诊断")])
     related = [p for p in pairs if row["case"] in (p["baseline_case"], p["target_case"])]
-    html += quant_table(related)
+    html += vae_comparisons(views, related, axes) if views else quant_table(related)
     if kernels:
         html += table("逐卡线性层汇总", "Rank 是 GPU 进程编号。每项合计只包含该路径的激活量化和矩阵乘法。"
                       "占比是激活量化耗时除以对应合计，分母为零时留空。",
@@ -886,6 +992,8 @@ def case_detail(root, row, pairs, kernels=None):
                     except ValueError:
                         item[key] = None
         html += table(title, hint, data, columns, peak_q=row.get("max_q_slots"))
+    if views:
+        return html
     html += table("本组参与的对照", "加速比 = 目标 FPS ÷ 基准 FPS，显存差 = 目标减基准。",
                   related, [("comparison","变量"), ("baseline","基准"), ("target","目标"),
                             ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比 (×)"),
@@ -893,84 +1001,8 @@ def case_detail(root, row, pairs, kernels=None):
     return html
 
 
-def render(root, rows, pairs, warnings, kernels=None, *, case_dir=None):
-    ids = [("id", "编号"), ("resolution", "请求尺寸")]
-    sequence_run = "sequence" in rows[0]
-    if sequence_run:
-        ids.append(("sequence", "输入"))
-    valid = [r for r in rows if r["speed"] == "ok"]
-    bad = [r for r in rows if r["notes"] or any(r[p] != "ok" for p in PHASES)]
-    cards = []
-    for res, seq in dict.fromkeys((r["resolution"], r.get("sequence")) for r in rows):
-        group = [r for r in valid if r["resolution"] == res and r.get("sequence") == seq]
-        if seq:
-            res += " · " + seq
-        best = max(group, key=lambda r: r["generated_fps"], default=None)
-        if best:
-            text = f'#{best["id"]} · {best["generated_fps"]:.2f} FPS'
-            info = f'{len(group)} 组测速成功 · {sum(r["realtime_ratio"] >= 1 for r in group)} 组平均吞吐达标'
-        else:
-            text, info = "暂无有效测速", "检查下方状态表"
-        cards.append(f"<article>{res} / 最高观测值<strong>{text}</strong>{info}</article>")
-    for r in rows:
-        if "rollout" in r:
-            mode = "SegAR" if r["rollout"] == "seg_ar" else "ChunkAR"
-            attention = "Sparse" if r["sparse"] else "Dense"
-            r["config"] = f'{mode} · {attention} · SP{r["sp"]} TP{r["tp"]}'
-            continue
-        r["config"] = (f'SP{r["sp"]} TP{r["tp"]} · ' + ("流式" if r["stream"] else "整片")
-                       + f' · 文本{int(r["text_cpu"])} DiT {r["dit_cpu"]} VAE{int(r["vae_cpu"])} · Tile {r["tile"]}')
-        if "dit_precision" in r:
-            r["config"] = (f'权重 {r["dit_precision"].upper()} / KV {r["kv_precision"].upper()} · '
-                           + r["config"] + f' · 历史 {r["history"]}')
-            if r["past_frames"] is not None:
-                r["config"] += f' / {r["past_frames"]} 帧'
-            if r["history"] == "temporal_context" and r["gamma"] is not None:
-                r["config"] += f' / γ={r["gamma"]}'
-            if "compute" in r:
-                mode = "W8A16 (none)" if r["compute"] == "none" else f'W8A8 ({r["compute"]})'
-                r["config"] = mode + " · PixelUMM " + r["vae_format"].upper() + " · " + r["config"]
-                if sequence_run:
-                    r["attention"] = "Sparse" if r["sparse"] else "Dense"
-                    r["config"] = f'{r["sequence"]} · {r["attention"]} · ' + r["config"]
-    options = "".join(f"<option>{v}</option>" for v in dict.fromkeys(r["resolution"] for r in rows))
-    page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Hy-Nomas 离线实验</title>
-<style>
-body{background:#f2f5f9;color:#162d44;font:15px/1.55 system-ui,sans-serif;margin:3vw auto;width:94%;max-width:1550px}
-h1,h2,p{margin:0 0 10px}h2{font-size:19px}p,article{color:#51667b}header{display:flex;gap:14px;flex-wrap:wrap}
-section,article{border:1px solid #dde5ee;background:white;border-radius:12px;padding:18px;margin-top:16px}
-article{flex:1;min-width:215px;border-top:4px solid #008578}strong{display:block;font-size:25px;color:#103e4c}
-.scroll{overflow:auto;max-height:65vh}table{border-collapse:separate;border-spacing:0;width:100%;font-size:14px;
-font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}td,th{padding:8px 10px;border-bottom:1px solid #e5ebf1}
-th{background:#233d56;color:white;position:sticky;top:0}tr:hover{background:#f0f7ff}.good{color:#007362;background:#e6f6ee}
-.warn{color:#923809;background:#fff1dd}.note{white-space:normal;text-align:left;min-width:290px;overflow-wrap:anywhere}
-select{font:inherit;padding:5px;margin:15px 0}td:first-child{font-weight:bold;position:sticky;left:0;background:white}
-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0;padding:12px 16px;background:#dce9f3;border-radius:12px}
-nav select{flex:1;min-width:170px;max-width:100%;margin:0;padding:9px;border:1px solid #acc4d8;border-radius:6px}
-button{background:#233d56;color:white;border:0;border-radius:6px;padding:10px 14px;cursor:pointer}
-button:disabled{opacity:.4;cursor:default}.peak{background:#baeee0;color:#064c40;font-weight:700}
-details{padding:8px;border-top:1px solid #dde5ee}summary{cursor:pointer}pre{overflow:auto;background:#f2f5f9;padding:12px}
-#detail p{overflow-wrap:anywhere}th{z-index:1}#detail td:first-child{text-align:left}
-.ranking h3{margin:24px 0 4px}.ranking label{font-size:19px;font-weight:700}
-.ranking .bar{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:160px;max-width:510px;
-background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
-.ranking label{display:block;position:sticky;top:0;background:white;z-index:2}
-.ranking select{margin:8px 0}.ranking details{margin-top:10px}
-@media(max-width:650px){nav select{flex-basis:100%}article{min-width:100px}strong{font-size:21px}section{padding:12px}}
-</style><body><h1>Hy-Nomas · 离线推理实验</h1>"""
-    header = page
-    choices = "".join(f'<option value="case-{i}">#{r["id"]} · {r["resolution"]} · {escape(r["config"])}'
-                      f' · 测速 {display(r["speed"])}</option>' for i, r in enumerate(rows))
-    page += ('<nav><label for="case-select">选择 Case</label><select id="case-select">'
-             '<option value="">全部实验概览</option>' + choices + '</select>'
-             '<button id="prev" disabled>上一组</button><button id="next">下一组</button>'
-             '<button id="home" disabled>返回概览</button></nav><main id="overview">')
-    page += (f'<p>{escape(root.name)} · {datetime.now():%Y-%m-%d %H:%M} · {len(rows)} 组 · '
-             f'{len(valid)} 组测速成功 · {sum(all(r[p]=="ok" for p in PHASES) for r in rows)} 组三轮可读</p>'
-             f'<header>{"".join(cards)}</header>')
-    page += "".join(f'<p class="warn">{escape(w)}</p>' for w in dict.fromkeys(warnings))
-    page += f'<label>表格按请求尺寸筛选 <select id="res"><option value="">全部</option>{options}</select></label>'
+def benchmark_tables(rows, pairs, ids, kernels, sequence_run):
+    page = ""
     page += quant_table(pairs)
     if sequence_run:
         page += table("BenchSeq · 长短输入的加速收益",
@@ -1001,8 +1033,7 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
             r["reused_phases"] = ", ".join(p for p in PHASES if r.get(p+"_reused_from"))
             r["reuse_sources"] = reuse_summary(r)
         if "compute" in rows[0]:
-            title = ("BenchINT8VAE · PixelUMM 精度与卸载" if "_pixelumm-" in rows[0]["case"]
-                     else "BenchINT8 · DiT 计算精度对照")
+            title = "BenchINT8 · DiT 计算精度对照"
             hint = ("none 为 W8A16 基线。img_mlp 仅对图像 MLP 启用 W8A8，all_linear 覆盖全部受支持的 INT8 线性层。"
                     "计算范围来自实验配置，KV 列表示缓存存储精度。")
             extra = [("compute", "W8A8 范围"), ("vae_format", "PixelUMM 精度")]
@@ -1041,20 +1072,123 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
                          ("realtime_ratio","实时倍率 (×)"), ("peak_allocated_gib","峰值 GiB"), ("seconds","秒"),
                          *decode,
                          ("max_q_slots","最大 Q"), ("max_kv_slots","最大 KV")])
-    page += table("02　需要核查的轮次", "无记录可能是仅测速或尚未启动。未完成可能仍在运行。错误分类来自日志末尾和汇总信息，请核对 实验名/轮次/run.log。",
-                  bad, ids + [("speed","speed"), ("modules","modules"), ("operators","operators"), ("notes","诊断与缺失"), ("case","实验名")])
-    page += table("03　成对比较", "加速比为目标 FPS ÷ 基准 FPS，显存差为目标减基准。负显存差表示节省显存。仅使用成功且输入签名匹配的 speed。",
-                  pairs, ([("sequence","输入")] if sequence_run else []) +
-                         [("resolution","尺寸"), ("comparison","变量"), ("baseline","基准"), ("target","目标"),
-                          ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比 (×)"),
-                          ("fps_change_pct","FPS 变化 %"), ("delta_gib","显存差 GiB"), ("status","可比性")])
-    page += table("04　各组最慢进程的模块耗时", "单位为秒。按 modules 总耗时选卡，展示该卡扣除嵌套阶段的耗时。流式解码可能绕过 VAE 计时。未归因包含采集开销。",
+    return page
+
+
+def render(root, rows, pairs, warnings, kernels=None, *, case_dir=None):
+    ids = [("id", "编号"), ("resolution", "请求尺寸")]
+    sequence_run = "sequence" in rows[0]
+    if sequence_run:
+        ids.append(("sequence", "输入"))
+    vae_run = not sequence_run and "_pixelumm-" in rows[0]["case"]
+    views = vae_views(rows) if vae_run else None
+    axes = VAE_AXES + [(k, label) for k, label in VAE_CONTEXT if vae_run and len({r.get(k) for r in rows}) > 1]
+    valid = [r for r in rows if r["speed"] == "ok"]
+    bad = [r for r in rows if r["notes"] or any(r[p] != "ok" for p in PHASES)]
+    cards = []
+    for res, seq in dict.fromkeys((r["resolution"], r.get("sequence")) for r in rows if not vae_run):
+        group = [r for r in valid if r["resolution"] == res and r.get("sequence") == seq]
+        if seq:
+            res += " · " + seq
+        best = max(group, key=lambda r: r["generated_fps"], default=None)
+        if best:
+            text = f'#{best["id"]} · {best["generated_fps"]:.2f} FPS'
+            info = f'{len(group)} 组测速成功 · {sum(r["realtime_ratio"] >= 1 for r in group)} 组平均吞吐达标'
+        else:
+            text, info = "暂无有效测速", "检查下方状态表"
+        cards.append(f"<article>{res} / 最高观测值<strong>{text}</strong>{info}</article>")
+    for r in rows:
+        if "rollout" in r:
+            mode = "SegAR" if r["rollout"] == "seg_ar" else "ChunkAR"
+            attention = "Sparse" if r["sparse"] else "Dense"
+            r["config"] = f'{mode} · {attention} · SP{r["sp"]} TP{r["tp"]}'
+            continue
+        r["config"] = (f'SP{r["sp"]} TP{r["tp"]} · ' + ("流式" if r["stream"] else "整片")
+                       + f' · 文本{int(r["text_cpu"])} DiT {r["dit_cpu"]} VAE{int(r["vae_cpu"])} · Tile {r["tile"]}')
+        if "dit_precision" in r:
+            r["config"] = (f'权重 {r["dit_precision"].upper()} / KV {r["kv_precision"].upper()} · '
+                           + r["config"] + f' · 历史 {r["history"]}')
+            if r["past_frames"] is not None:
+                r["config"] += f' / {r["past_frames"]} 帧'
+            if r["history"] == "temporal_context" and r["gamma"] is not None:
+                r["config"] += f' / γ={r["gamma"]}'
+            if "compute" in r:
+                mode = "W8A16 (none)" if r["compute"] == "none" else f'W8A8 ({r["compute"]})'
+                r["config"] = mode + " · PixelUMM " + r["vae_format"].upper() + " · " + r["config"]
+                if sequence_run:
+                    r["attention"] = "Sparse" if r["sparse"] else "Dense"
+                    r["config"] = f'{r["sequence"]} · {r["attention"]} · ' + r["config"]
+    if views:
+        rows = list(views.values())
+        ids = [("id", "编号")] + axes
+    options = "".join(f"<option>{v}</option>" for v in dict.fromkeys(r["resolution"] for r in rows))
+    page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Hy-Nomas 离线实验</title>
+<style>
+body{background:#f2f5f9;color:#162d44;font:15px/1.55 system-ui,sans-serif;margin:3vw auto;width:94%;max-width:1550px}
+h1,h2,p{margin:0 0 10px}h2{font-size:19px}p,article{color:#51667b}header{display:flex;gap:14px;flex-wrap:wrap}
+section,article{border:1px solid #dde5ee;background:white;border-radius:12px;padding:18px;margin-top:16px}
+article{flex:1;min-width:215px;border-top:4px solid #008578}strong{display:block;font-size:25px;color:#103e4c}
+.scroll{overflow:auto;max-height:65vh}table{border-collapse:separate;border-spacing:0;width:100%;font-size:14px;
+font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}td,th{padding:8px 10px;border-bottom:1px solid #e5ebf1}
+th{background:#233d56;color:white;position:sticky;top:0}tr:hover{background:#f0f7ff}.good{color:#007362;background:#e6f6ee}
+.warn{color:#923809;background:#fff1dd}.note{white-space:normal;text-align:left;min-width:290px;overflow-wrap:anywhere}
+select{font:inherit;padding:5px;margin:15px 0}td:first-child{font-weight:bold;position:sticky;left:0;background:white}
+nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0;padding:12px 16px;background:#dce9f3;border-radius:12px}
+nav select{flex:1;min-width:170px;max-width:100%;margin:0;padding:9px;border:1px solid #acc4d8;border-radius:6px}
+button{background:#233d56;color:white;border:0;border-radius:6px;padding:10px 14px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}.peak{background:#baeee0;color:#064c40;font-weight:700}
+details{padding:8px;border-top:1px solid #dde5ee}summary{cursor:pointer}pre{overflow:auto;background:#f2f5f9;padding:12px}
+#detail p{overflow-wrap:anywhere}th{z-index:1}#detail td:first-child{text-align:left}
+.ranking h3{margin:24px 0 4px}.ranking label{font-size:19px;font-weight:700}
+.ranking .bar{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:160px;max-width:510px;
+background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
+.ranking label{display:block;position:sticky;top:0;background:white;z-index:2}
+.ranking select{margin:8px 0}.ranking details{margin-top:10px}
+@media(max-width:650px){nav select{flex-basis:100%}article{min-width:100px}strong{font-size:21px}section{padding:12px}}
+</style><body><h1>Hy-Nomas · 离线推理实验</h1>"""
+    header = page
+    choices = "".join(f'<option value="case-{i}">#{r["id"]} · {r["resolution"]} · {escape(r["config"])}'
+                      f' · 测速 {display(r["speed"])}</option>' for i, r in enumerate(rows))
+    page += ('<nav><label for="case-select">选择 Case</label><select id="case-select">'
+             '<option value="">全部实验概览</option>' + choices + '</select>'
+             '<button id="prev" disabled>上一组</button><button id="next">下一组</button>'
+             '<button id="home" disabled>返回概览</button></nav><main id="overview">')
+    page += (f'<p>{escape(root.name)} · {datetime.now():%Y-%m-%d %H:%M} · {len(rows)} 组 · '
+             f'{len(valid)} 组测速成功 · {sum(all(r[p]=="ok" for p in PHASES) for r in rows)} 组三轮可读</p>'
+             f'<header>{"".join(cards)}</header>')
+    page += "".join(f'<p class="warn">{escape(w)}</p>' for w in dict.fromkeys(warnings))
+    if not views:
+        page += f'<label>表格按请求尺寸筛选 <select id="res"><option value="">全部</option>{options}</select></label>'
+    if views:
+        bad = [views[r["case"]] for r in bad]
+        page += vae_overview(views, pairs, kernels, axes)
+    else:
+        page += benchmark_tables(rows, pairs, ids, kernels, sequence_run)
+    if not views or bad:
+        if views:
+            page += f"<details><summary>需要核查的实验（{len(bad)} 组）</summary>"
+        page += table("需要核查的轮次" if views else "02　需要核查的轮次", "无记录可能是仅测速或尚未启动。未完成可能仍在运行。错误分类来自日志末尾和汇总信息，请核对 实验名/轮次/run.log。",
+                      bad, ids + [("speed","speed"), ("modules","modules"), ("operators","operators"), ("notes","诊断与缺失"), ("case","实验名")])
+        if views:
+            page += "</details>"
+    if views:
+        page += "<details><summary>模块耗时与 GPU 通信</summary>"
+    else:
+        page += table("03　成对比较", "加速比为目标 FPS ÷ 基准 FPS，显存差为目标减基准。负显存差表示节省显存。仅使用成功且输入签名匹配的 speed。",
+                      pairs, ([("sequence","输入")] if sequence_run else []) +
+                             [("resolution","尺寸"), ("comparison","变量"), ("baseline","基准"), ("target","目标"),
+                              ("baseline_fps","基准 FPS"), ("target_fps","目标 FPS"), ("speedup","加速比 (×)"),
+                              ("fps_change_pct","FPS 变化 %"), ("delta_gib","显存差 GiB"), ("status","可比性")])
+    page += table("各组最慢进程的模块耗时" if views else "04　各组最慢进程的模块耗时", "单位为秒。按 modules 总耗时选卡，展示该卡扣除嵌套阶段的耗时。流式解码可能绕过 VAE 计时。未归因包含采集开销。",
                   [r for r in rows if r["modules"] == "ok"], ids + [("module_rank","Rank"), ("module_total_s","总秒数"),
                   ("top_stage","最大分组"), ("top_pct","占比 %")] + [(k+"_s", v + " (s)") for k,v in LABELS.items()])
-    page += table("05　GPU 通信", "前四项按卡平均，时间为毫秒。仅通信时间不能直接视为可消除的延迟。SP 逻辑发送量不覆盖 TP。",
+    page += table("GPU 通信" if views else "05　GPU 通信", "前四项按卡平均，时间为毫秒。仅通信时间不能直接视为可消除的延迟。SP 逻辑发送量不覆盖 TP。",
                   [r for r in rows if r["operators"] == "ok"], ids + [("avg_nccl_union_ms","NCCL (ms)"),
                   ("avg_overlap_other_kernels_ms","重叠 (ms)"), ("avg_nccl_only_ms","仅通信 (ms)"), ("avg_nccl_pct_kernel_busy","忙碌占比 %"),
                   ("nccl_only_max_ms","最大仅通信 (ms)"), ("nccl_rank","对应 Rank"), ("avg_sp_send_gib","每卡 SP 发送 GiB")])
+    if views:
+        page += "</details>"
     filenames = [f'case-{r["id"]}.html' if str(r["id"]).isdigit() else f'unknown-{i}.html'
                  for i, r in enumerate(rows)]
     if case_dir:
@@ -1072,7 +1206,7 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
     </script>"""
     templates = []
     for i, r in enumerate(rows):
-        body = case_detail(root, r, pairs, (kernels or {}).get(r["case"]))
+        body = case_detail(root, r, pairs, (kernels or {}).get(r["case"]), views=views, axes=axes)
         if case_dir:
             nav = '<nav><a href="../index.html">返回概览</a>'
             if i:
@@ -1104,7 +1238,7 @@ background:linear-gradient(to right,#cdeee9 var(--bar),transparent var(--bar))}
     byId('prev').onclick = () => show(picker.selectedIndex - 1);
     byId('next').onclick = () => show(picker.selectedIndex + 1);
     byId('home').onclick = () => show(0);
-    byId('res').onchange = function() {
+    if (byId('res')) byId('res').onchange = function() {
         document.querySelectorAll('#overview tbody tr').forEach(r=>r.hidden=!!this.value&&r.dataset.res!==this.value);
     };
     show(picker.selectedIndex);
