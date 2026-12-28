@@ -52,6 +52,19 @@ W8A16 对应 `none`，W8A8 对应 `all_linear`，对受支持的 INT8 线性层�
 
 ## 报告
 
+### 480p 视频质量对照
+
+在安装了 NumPy 和 OpenCV 的推理环境中运行。两个 baseline 参数分别传入 short、long 的本地参考视频文件路径。默认从各自成功的 speed 记录中选择生成 FPS 最高的组，平局取编号较小者。也可按 short、long 的顺序指定组号，下面的 8 和 16 仅作示例。
+
+```bash
+python seq_quality.py output/seq --short /data/short.mp4 --long /data/long.mp4
+python seq_quality.py output/seq --short /data/short.mp4 --long /data/long.mp4 --cases 8 16 -o output/seq/report/quality_8_16.html
+```
+
+默认输出 `output/seq/report/quality.html`，可单独复制。每组读取 `speed/` 下唯一的 MP4（排除键盘叠加副本 `*_keys.mp4`）。脚本核对 480×832、播放帧率及帧数，按解码顺序配对。请使用相同提示词、种子、时间起点及编码设置的参考视频。全片 RGB PSNR、灰度 SSIM 和 RGB MAE 衡量与各自参考的差异，不能据此比较两个不同输入的绝对画质。逐帧滑块更新指标，三张预览图固定展示最低 PSNR 帧。
+
+### 性能对照
+
 先看 `output/seq/report/quick/index.html` 或同目录的 `sequence_gains.csv`。13 行中 Group128、INT8 KV、Sparse 各有 4 种固定背景，另有 1 行三项组合收益。每行左右并列 short 和 long 各自的加速比，数值大于 1 表示加速，显存差小于 0 表示节省。比如开启其他两项时，Group128 看 7→8 和 15→16，INT8 KV 看 6→8 和 14→16，Sparse 看 4→8 和 12→16。
 
 每个输入内部检查实际 prompt 哈希、步数、种子、帧数、播放帧率、段长、块长、分辨率、Token 和逐卡审计。失败或数据不足的比较保留状态，加速比留空。详细的 26 对比较见 `comparisons.csv`，每组实测值见 `results.csv`。完整报告在 `report/index.html`，包含逐卡模块、算子、通信和 Trace 内核统计，详见 `report/kernels.csv`。
