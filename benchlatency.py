@@ -27,23 +27,11 @@ def plan(src, ids):
     backend = settings.get("fp8_backend", "deepgemm")
     if backend not in ("deepgemm", "triton") or args.history != "recent":
         raise ValueError("Unrecognized BenchSeq backend or history")
-    if (src / "preset.yaml").read_bytes() != Path(args.config).read_bytes():
-        raise ValueError("Source preset differs from the current YAML")
     catalog = list(SequenceCase.catalog(args.tile, backend=backend))
     if len(set(ids)) != 2 or not all(1 <= i <= len(catalog) for i in ids):
         raise ValueError("Supply two distinct BenchSeq IDs in 1..16")
     selected = [catalog[i - 1] for i in ids]
     SequenceCase.prepare(args, selected)
-    for case in selected:
-        path = src / case.label / "speed"
-        saved = read(path / "command.json")
-
-        # Never execute an arbitrary command from a report directory.
-        def normalized(cmd):
-            return [x for x in cmd if not x.startswith("inference.save_path=")]
-
-        if normalized(saved["argv"]) != normalized(bench3.command(case, "speed", path, args)):
-            raise ValueError(f"{case.label}: regenerated arguments differ from source command.json")
     return args, selected
 
 
@@ -183,26 +171,21 @@ def nsys_command(folder):
     ]
 
 
-def measure(case, phase, folder, args, opts, source, ref):
+def measure(case, phase, folder, args, opts, case_id, ref):
     kind = phase.split("-")[0]
     grid = "speed" if kind == "ncu" else kind
     cmd = bench3.command(case, grid, folder, args)
-    settings = read(source / "command.json")["env"]
-    overrides = {
-        k: settings[k]
-        for k in (
-            "NCCL_SOCKET_IFNAME",
-            "NCCL_IB_DISABLE",
-            "HY_AR_KV_INT8_STORAGE",
-            "HY_DIT_COMPILE_PREPOST",
-            "HY_KV_ARCHIVE_DEVICE",
-            "HY_GRID_WARMUP",
-        )
-    }
-    devices = os.getenv("CUDA_VISIBLE_DEVICES", settings["CUDA_VISIBLE_DEVICES"]).split(",")[:8]
+    # Use the same settings as a new BenchSeq run, not a previous launcher's environment.
+    devices = os.getenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")[:8]
     if len(set(devices)) != 8 or any(not d.strip() or d == "-1" for d in devices):
         raise ValueError("Need eight distinct visible GPUs")
-    overrides.update(
+    overrides = dict(
+        NCCL_SOCKET_IFNAME=os.getenv("NCCL_SOCKET_IFNAME", "lo"),
+        NCCL_IB_DISABLE=os.getenv("NCCL_IB_DISABLE", "1"),
+        HY_AR_KV_INT8_STORAGE="0",
+        HY_DIT_COMPILE_PREPOST="0",
+        HY_KV_ARCHIVE_DEVICE="cpu",
+        HY_GRID_WARMUP=str(int(not args.no_warmup)),
         CUDA_VISIBLE_DEVICES=",".join(devices),
         HY_GRID_PASS=grid,
         HY_SEQ_LATENCY="1",
@@ -250,8 +233,11 @@ def measure(case, phase, folder, args, opts, source, ref):
             opts.ncu_timeout if kind == "ncu" else opts.timeout,
         )
         p = perf(folder)
-        if signature(p) != ref:
-            raise ValueError("Input / schedule differs from original BenchSeq result")
+        baseline = folder.parent.parent / f"case-{case_id}.signature.json"
+        expected = read(baseline) if baseline.exists() else ref
+        actual = signature(p)
+        if expected is not None and actual != expected:
+            raise ValueError(f"Input or schedule differs between latency passes for Case {case_id}")
         if kind in ("ncu", "nsys"):
             report = native_file(folder, kind)
             if not report.is_file() or not report.stat().st_size:
@@ -262,6 +248,8 @@ def measure(case, phase, folder, args, opts, source, ref):
             collect(folder, grid, "seg_ar", case.sparse, 8)
             if kind == "speed":
                 playback(p, case.stream)
+                if expected is None:
+                    write(baseline, actual)
         write(status, dict(ok=True))
     except Exception as exc:
         write(status, dict(ok=False, error=str(exc)))
@@ -275,7 +263,10 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--report", type=Path, help="regenerate HTML only")
-    parser.add_argument("--mode", choices=["both", "offline", "stream"], default="both")
+    parser.add_argument(
+        "--mode", choices=["both", "offline", "stream"], default="offline",
+        help="Use BenchSeq's offline delivery by default. Choose both to also profile streaming.",
+    )
     parser.add_argument("--repeat", type=int, default=1, help="speed samples per mode")
     parser.add_argument("--speed-only", action="store_true")
     parser.add_argument("--interval", type=float, default=0.25, help="GPU sampling seconds")
@@ -331,9 +322,16 @@ def main():
     if opts.ncu:
         phases.append("ncu")
     jobs, metadata = [], []
+    # Only legacy latency manifests carried the original speed signature.
+    previous = {c["id"]: c.get("ref") for c in saved["cases"]} if opts.resume else {}
     for i, base in zip(opts.cases, selected):
-        source = src / base.label / "speed"
-        ref = signature(perf(source))
+        print(
+            f"BenchSeq #{i}: {base.sequence} | DiT {base.compute} | KV {base.kv_precision} | "
+            f"{'sparse' if base.sparse else 'dense'} | VAE {base.vae_format} | "
+            f"{base.height}x{base.width} | SP{base.sp}/TP{base.tp}",
+            flush=True,
+        )
+        ref = previous.get(i)
         for mode in modes:
             case = replace(base, stream=mode == "stream")
             name = f"case-{i}-{mode}"
@@ -350,7 +348,7 @@ def main():
                     ref=ref,
                 )
             )
-            jobs.append((case, name, source, ref))
+            jobs.append((case, name, i, ref))
     manifest = dict(
         cases=metadata,
         phases=phases,
@@ -385,11 +383,11 @@ def main():
 def run_jobs(jobs, phases, root, args, opts):
     succeeded = set()
     for phase in phases:
-        for case, name, source, ref in jobs:
+        for case, name, case_id, ref in jobs:
             if name not in succeeded and not phase.startswith("speed"):
                 continue
             try:
-                measure(case, phase, root / name / phase, args, opts, source, ref)
+                measure(case, phase, root / name / phase, args, opts, case_id, ref)
                 if phase.startswith("speed"):
                     succeeded.add(name)
             except Exception as exc:

@@ -1,22 +1,24 @@
 # BenchSeq 双组时延与播放分析
 
-从仓库根目录运行。用原始 BenchSeq 结果目录及两组全局编号作为输入。下面的 4 和 16 仅为示例，脚本不按 FPS 自动重排编号。默认每组都跑整片交付与 SegAR 按段交付，一共四种配置。单机 SP8/TP1，逐次串行启动。
+从仓库根目录运行。输入 BenchSeq 结果目录和两个全局组号，下面的 4 和 16 仅为示例。默认只测指定的两组，保持 BenchSeq 的整片交付方式。加上 `--nsight` 后，每组依次参与测速、模块、算子、Nsight Systems 和 Nsight Compute 五轮，共启动十次，单机 SP8/TP1 串行执行。
 
 ```bash
 python benchlatency.py --from-run output/seq_triton --cases 4 16 --output output/lat --wait8 --nsight
 ```
 
-第一轮检查可选 `--dry-run`，不启动 GPU。输入需要原先的 `benchseq.json`、`preset.yaml`、两组 speed 下的 `command.json` 与单个 `*.performance.json`，权重及输入文件须仍在原路径。用当前 BenchSeq 代码重建参数后核对原始命令，校验预设内容。每轮结束再核对实际 prompt 哈希、种子、步数、尺寸、帧数、播放帧率、边界和序列长度。不会执行旧记录中的 shell 命令。没有逐字节验证大权重文件或整个容器环境。
+旧目录只需要 `benchseq.json`。脚本沿用其中的长短输入、权重路径、种子、FP8 后端和命令行覆盖项，按 BenchSeq 的全局组号选择长短序列、DiT 计算方式、KV 精度和稀疏开关。未指定的参数沿用服务器上配置路径指向的当前 YAML，可能与历史测速时不同。无需复制或覆盖旧 `preset.yaml`，也无需旧的测速日志、视频或性能文件。实际运行时需能访问配置、权重和输入文件。
+
+加 `--dry-run` 可先查看两组参数和轮次，不启动 GPU。每组首次成功测速后，脚本在新输出目录写入 `case-组号.signature.json`，后续轮次按组核对 prompt 哈希、种子、步数、尺寸、帧数、播放帧率、边界和序列长度。更换输入或修改基础 YAML 后，请使用新输出目录，避免混用不同配置的结果。
 
 | 参数 | 行为 |
 |---|---|
-| `--mode both` | 默认。也可用 `offline` 或 `stream` 单独测一种交付方式 |
+| `--mode offline` | 默认只跑原组的整片交付。`stream` 只测按段交付，`both` 对每组各测两种交付方式，共四种配置 |
 | `--repeat 3` | 每个配置独立启动三次 speed，沿用原先预热设置。模块、算子与 NCU 每种配置各跑一次。默认一次测速 |
 | `--speed-only` | 跳过 modules 和 operators。显式指定的 Nsight 轮仍会运行 |
 | `--budget 1` | 首批与每段回调的时间预算，单位秒。不会修改输入段长 |
 | `--interval 0.25` | GPU 采样周期，单位秒。实际频率受 nvidia-smi 查询时间限制 |
 | `--wait8` | 每轮开始前检查八张卡，要求连续空闲 60 秒。失败轮次留给 resume 重跑，永久 OOM 不会无限重试 |
-| `--nsight` | 同时选择 NSYS 和 NCU，分别独立运行。两组编号 × 两种交付 × 五轮，默认共 20 轮 |
+| `--nsight` | 同时选择 NSYS 和 NCU，分别独立运行。默认两组共 10 轮，加 `--mode both` 后共 20 轮 |
 | `--nsys` | 单独启用八卡时间线，要求容器内有 nsys。无 nsys 时其他轮继续运行 |
 | `--ncu` | 另跑 Rank 0 硬件计数器采样，默认不开。需要容器内有 ncu，且 GPU 性能计数器访问已授权 |
 | `--kernel _vae_fp8_gemm` | NCU 内核名称正则。默认覆盖 Group128、Triton VAE、部分 Flex、向量及 BF16 GEMM 内核。只针对本地计算内核，避免对 NCCL 重放 |
@@ -29,9 +31,9 @@ python benchlatency.py --from-run output/seq_triton --cases 4 16 --output output
 
 | 示例路径 | 用途 |
 |---|---|
-| `case-4-stream/nsys/timeline.nsys-rep` | Nsight Systems 查看 8 个 Rank 的 CUDA、NVTX 和 OS Runtime 时间线。先定位 seq_rank_0 至 seq_rank_7，再看 denoise、cache_write、flex_attention_call、vae_stream_preview、output_to_cpu 与 NCCL 内核 |
-| `case-4-stream/ncu/kernels.ncu-rep` | Nsight Compute 打开 Rank 0 的内核采样。请求 Speed of Light、Roofline、内存、计算、占用、调度、Warp 停顿与指令相关面板。可用信息由设备和当前 NCU 版本决定 |
-| `case-4-stream/ncu/counters.csv` | 原始 NCU Raw 表，带原始指标名及单位。对照 GUI 时按 Kernel Name、ID、Context、Stream、Grid 和 Block 定位 |
+| `case-4-offline/nsys/timeline.nsys-rep` | Nsight Systems 查看 8 个 Rank 的 CUDA、NVTX 和 OS Runtime 时间线。先定位 seq_rank_0 至 seq_rank_7，再看 denoise、cache_write、flex_attention_call、output_to_cpu 与 NCCL 内核 |
+| `case-4-offline/ncu/kernels.ncu-rep` | Nsight Compute 打开 Rank 0 的内核采样。请求 Speed of Light、Roofline、内存、计算、占用、调度、Warp 停顿与指令相关面板。可用信息由设备和当前 NCU 版本决定 |
+| `case-4-offline/ncu/counters.csv` | 原始 NCU Raw 表，带原始指标名及单位。对照 GUI 时按 Kernel Name、ID、Context、Stream、Grid 和 Block 定位 |
 | `kernel_pressure.csv` | 汇总成功采样的每个内核，保留计算矩阵、向量、显存、缓存和分类依据，不按调用次数外推整次推理 |
 
 `--nsight` 等价于 `--nsys --ncu`。若已有结果只需补采，执行 `python benchlatency.py --resume output/lat --nsight`。只装了 NCU 可换成 `--ncu`。原先只保存 CSV 的 NCU 轮需要重新采样，旧 CSV 无法还原二进制报告。失败时检查对应的 `run.log`、`status.json` 和 `counters.csv`。若出现 ERR_NVGPUCTRPERM，需要由服务器管理员授予性能计数器权限。
