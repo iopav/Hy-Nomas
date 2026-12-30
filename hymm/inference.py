@@ -1709,7 +1709,7 @@ def main():
             )
 
     grid_pass = os.getenv("HY_GRID_PASS")
-    if (profile_memory or grid_pass == "operators") and rollout_type in ("seg_ar", "chunk_ar"):
+    if (profile_memory or grid_pass in ("operators", "nsys")) and rollout_type in ("seg_ar", "chunk_ar"):
         from hymm.utils.inference_metrics import install_pipeline_stages
         install_pipeline_stages(pipeline)
 
@@ -2233,9 +2233,30 @@ def main():
             if grid_pass == "operators":
                 from hymm.utils.session_metrics import profile_rank
                 trace = profile_rank(Path(args.inference.save_path), rank, device)
+            elif grid_pass == "nsys" and os.getenv("HY_SEQ_LATENCY") == "1":
+                from hymm.utils.seq_handoff import system_timeline
+                trace = system_timeline(rank)
+        latency = os.getenv("HY_SEQ_LATENCY") == "1" and rollout_type == "seg_ar"
+        if latency:
+            from hymm.utils.seq_handoff import Handoff, LinearShapes
+            if skip_first_turn:
+                raise ValueError("Latency measurement requires untrimmed output")
+        shapes = None
+        if latency and grid_pass == "modules" and not warming:
+            shapes = LinearShapes(pipeline)
         with trace, offline_sample_mode(inference_mode_enabled), InferenceMetrics(
             device, detailed=profile_memory and not warming, jsonl=None if warming else sample_metrics_path
         ) as sample_metrics:
+            probe = None
+            extra = {}
+            if latency and rank == 0:
+                probe = Handoff(sample_metrics.started, entry_num_frames, args.inference.output_chunk_frames)
+                if args.inference.seg_ar_segment_vae_decode:
+                    extra["segment_callback"] = lambda i, n, prompt, prefix: probe.callback(
+                        i, n, prefix, pipeline._last_pixelumm_streaming_metadata["stable_pixel_frames"]
+                    )
+                if not warming and os.getenv("HY_SEQ_NCU") == "1":
+                    torch.cuda.nvtx.range_push("seq_measure")
             # Persist the final DiT latents alongside each generated video.
             if getattr(args.inference, "save_latents", False):
                 if rollout_type == "one_shot":
@@ -2283,13 +2304,19 @@ def main():
                     segment_has_camera=segment_has_camera,
                     cfg_schedule=getattr(args.inference, "cfg_schedule", None),
                     cfg_skip_steps=getattr(args.inference, "cfg_skip_steps", 0),
+                    **extra,
                 )
 
             with stage("output_to_cpu"):
-                video_np = video_to_uint8_numpy(
-                    output[0], chunk_frames=args.inference.output_chunk_frames,
-                ) if rank_within_sp == 0 else None
+                if probe:
+                    video_np = probe.finish(output[0])
+                else:
+                    video_np = video_to_uint8_numpy(
+                        output[0], chunk_frames=args.inference.output_chunk_frames,
+                    ) if rank_within_sp == 0 else None
                 del output
+            if probe and not warming and os.getenv("HY_SEQ_NCU") == "1":
+                torch.cuda.nvtx.range_pop()
         if warming:
             del video_np
             continue
@@ -2300,6 +2327,11 @@ def main():
                                 "text_encoder": tensor_storage_bytes(pipeline.text_encoder),
                                 "vae": tensor_storage_bytes(pipeline.vae),
                             })
+        if probe:
+            rank_metrics["handoff"] = dict(start=sample_metrics.started, events=probe.events,
+                                           previews=probe.previews)
+        if shapes:
+            shapes.save(Path(args.inference.save_path), rank)
         if grid_pass:
             rank_metrics["sparse_calls"] = sum(pipeline._last_kv_optimization_audit["sparse_calls"])
             rank_metrics["ar_chunk_ms"] = [a.elapsed_time(b) for a, b in pipeline.grid_events]

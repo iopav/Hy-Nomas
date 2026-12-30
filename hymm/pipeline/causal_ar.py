@@ -3,6 +3,7 @@
 import math
 import os
 import time
+from contextlib import nullcontext
 from typing import Callable, List, Optional
 
 import torch
@@ -2969,12 +2970,12 @@ class CPTCausalInferencePipeline(BasePipeline):
                                 held_pixel_frames = (
                                     0 if is_last_chunk else self.vae.hold_back_pixel_frames
                                 )
-                                preview_update = (
-                                    self._interactive_pixelumm_decode_session.push_preview(
+                                with (stage("vae_stream_preview") if os.getenv("HY_SEQ_LATENCY") == "1"
+                                      and benchmark in ("modules", "operators", "nsys") else nullcontext()):
+                                    preview_update = self._interactive_pixelumm_decode_session.push_preview(
                                         self._prepare_vae_decode_latents(latents.detach()),
                                         pixel_frames=segment_pixel_frames,
                                     )
-                                )
                                 self._last_pixelumm_streaming_metadata = {
                                     "replace_pixel_start": pixelumm_output_pixel_start,
                                     "replace_pixel_frames": (
