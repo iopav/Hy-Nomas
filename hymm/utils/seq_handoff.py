@@ -3,7 +3,9 @@
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 import json
-from time import perf_counter
+import os
+from pathlib import Path
+from time import perf_counter, sleep, time
 
 import numpy as np
 
@@ -11,25 +13,90 @@ from hymm.utils.video_output import video_to_uint8_numpy
 
 
 @contextmanager
+def capture_window(rank, world, gate, nvtx, note, timeout=120):
+    """Park peers on the CPU across both edges of the node-wide CUDA trace.
+
+    The old final NCCL barrier let nonzero ranks enqueue all_gather_object
+    while rank 0 was still inside range_pop. A second NCCL barrier there
+    would introduce the very same dependency. Use fresh local files instead.
+    """
+
+    def wait_for(paths):
+        deadline = perf_counter() + timeout
+        while True:
+            if (gate / "aborted").exists():
+                raise RuntimeError("A peer aborted NSYS capture")
+            missing = [p.name for p in paths if not p.exists()]
+            if not missing:
+                return
+            if perf_counter() >= deadline:
+                raise TimeoutError(f"NSYS CPU rendezvous timed out waiting for {missing}")
+            sleep(0.02)
+
+    def arrive(state):
+        note(state)
+        (gate / f"{state}.{rank}").touch()
+        if rank == 0:
+            wait_for([gate / f"{state}.{i}" for i in range(world)])
+
+    try:
+        arrive("ready")
+        if rank == 0:
+            note("opening")
+        with nvtx.range("seq_capture") if rank == 0 else nullcontext():
+            if rank == 0:
+                (gate / "open").touch()
+            else:
+                wait_for([gate / "open"])
+            note("capturing")
+            yield
+            # The inner InferenceMetrics.__exit__ already synchronized this GPU.
+            arrive("drained")
+            if rank == 0:
+                note("closing")
+        if rank == 0:
+            (gate / "closed").touch()
+        else:
+            wait_for([gate / "closed"])
+        note("released")
+    except BaseException:
+        (gate / "aborted").touch()
+        note("failed")
+        raise
+
+
+@contextmanager
 def system_timeline(rank):
-    """One NVTX capture trigger for the node, with stage markers on every rank."""
+    """Local NVTX annotations. No new CUDA collectives for tracing."""
     import torch
     from hymm.utils.inference_metrics import observe_stages
+
+    directory = os.getenv("HY_SEQ_TRACE_DIR")
+    gate = os.getenv("HY_SEQ_GATE_DIR")
+    counts = Counter()
+
+    def note(stage):
+        if directory:
+            counts[stage] += 1
+            with (Path(directory) / f"rank{rank}.jsonl").open("a", encoding="utf-8") as log:
+                print(
+                    json.dumps(dict(ts=time(), stage=stage, count=counts[stage], pid=os.getpid())), file=log
+                )
 
     class Markers:
         @staticmethod
         def stage(name):
+            if name in ("denoise", "cache_write", "vae_total", "vae_stream_preview", "output_to_cpu"):
+                note(name)
             return torch.cuda.nvtx.range(name)
 
-    def rendezvous():
-        if torch.distributed.is_initialized():
-            torch.distributed.barrier()
-
-    with torch.cuda.nvtx.range("seq_capture") if rank == 0 else nullcontext():
-        rendezvous()
-        with torch.cuda.nvtx.range(f"seq_rank_{rank}"), observe_stages(Markers()):
-            yield
-        rendezvous()
+    window = nullcontext()
+    if gate:
+        world = torch.distributed.get_world_size()
+        torch.cuda.synchronize()
+        window = capture_window(rank, world, Path(gate), torch.cuda.nvtx, note)
+    with window, torch.cuda.nvtx.range(f"seq_rank_{rank}"), observe_stages(Markers()):
+        yield
 
 
 class Handoff:

@@ -7,6 +7,7 @@ from collections import defaultdict
 from html import escape
 from statistics import mean, median
 from benchmark_5090 import write_csv
+from latency_guard import trace_progress
 from report import rank_top
 
 
@@ -148,7 +149,11 @@ def pressure(item):
         gap = scores[top] - scores[second]
         if scores[top] >= 70 and gap >= 15:
             winner = top
-    labels = {"cube": "Tensor 主导候选", "vec": "Vec-bound 候选", "memory": "访存主导候选"}
+    labels = {
+        "cube": "Tensor 主导候选",
+        "vec": "Vec-bound 候选",
+        "memory": "访存主导候选",
+    }
     return dict(
         cube_pct=item["tensor"],
         vec_pct=vec,
@@ -231,7 +236,16 @@ def table(data, fields):
 
 
 def curves(series, xmax, ymax, unit):
-    colors = ["#007e76", "#d35c30", "#5653b0", "#a33865", "#1960a5", "#8e6900", "#47853a", "#72442e"]
+    colors = [
+        "#007e76",
+        "#d35c30",
+        "#5653b0",
+        "#a33865",
+        "#1960a5",
+        "#8e6900",
+        "#47853a",
+        "#72442e",
+    ]
     svg = '<svg viewBox="0 0 760 196" role="img">'
     for i in range(5):
         y = 162 - i * 36
@@ -366,8 +380,49 @@ def linear_model(folder):
     return html
 
 
+def timeline_status(folder):
+    """Use durable observations, including partial output from the previous launcher."""
+    if not folder.is_dir():
+        return ""
+    markers = trace_progress(folder)
+    counts = {
+        stage: sum(v.startswith(stage + " ") for v in markers.values())
+        for stage in ("released", "drained", "closing")
+    }
+    if any(folder.rglob("*.performance.json")):
+        stage = "已写出推理指标，检查进程退出和 NSYS 报告生成"
+    elif any(folder.rglob("*.metrics.rank*.json")):
+        stage = "已通过采集后的分布式指标汇总"
+    elif counts["released"] == 8:
+        stage = "采集结束，八卡均已放行"
+    elif counts["closing"]:
+        stage = "八卡推理已结束，Rank 0 已进入关闭采集步骤"
+    elif markers:
+        stage = "已到达采集窗口，查看各卡最后标记"
+    elif any(folder.glob("model_load.rank*.json")):
+        stage = "已有模型加载记录，未找到采集进度标记"
+    elif (folder / "launch.json").exists():
+        stage = "已记录启动，缺少模型加载完成记录"
+    else:
+        stage = "没有可确认的启动记录"
+    text = f"<p>{escape(folder.name)} · {stage}</p>"
+    if markers:
+        text += table(
+            [{"rank": f"rank{i}", "marker": markers.get(f"rank{i}", "无记录")} for i in range(8)],
+            [("rank", "进程"), ("marker", "最后标记及次数")],
+        )
+    return text
+
+
 def profile(folder, ok):
     html = ""
+    history = sorted(folder.glob("nsys.previous-*"))
+    if "nsys" not in ok and (folder / "nsys").is_dir():
+        html += "<h3>NSYS 未完成</h3>" + timeline_status(folder / "nsys")
+    if history:
+        html += (
+            "<details><summary>上次 NSYS 留下的记录</summary>" + timeline_status(history[-1]) + "</details>"
+        )
     stages = rows(folder / "modules/rank_stages.csv") if "modules" in ok else []
     comm = rows(folder / "operators/communication.csv") if "operators" in ok else []
     if stages:
@@ -419,13 +474,41 @@ def profile(folder, ok):
                 + "</details>"
             )
     for kind in ("nsys", "ncu"):
+        if kind not in ok:
+            continue
         path = native_file(folder / kind, kind)
         if path.is_file() and path.stat().st_size:
             link = path.relative_to(folder.parent).as_posix()
             html += f'<p><a href="{escape(link)}" download>{escape(link)}</a> · {path.stat().st_size / 2**20:.2f} MiB</p>'
+            if kind == "nsys":
+                record = folder / kind / "command.json"
+                if record.exists() and "--trace=nvtx" in read(record)["argv"]:
+                    html += "<p>仅记录八进程的 NVTX 主机标记。没有 CUDA 内核或 OSRT 轨迹，标记区间不等同于 GPU 执行时间。</p>"
+                elif record.exists() and "--trace=cuda,nvtx,osrt" in read(record)["argv"]:
+                    html += "<p>复用旧版 CUDA、NVTX 和 OSRT 时间线。与新版采集开销不同，耗时对比请看 speed 轮。</p>"
+                else:
+                    html += "<p>八卡 CUDA 与 NVTX 时间线。按 seq_rank_0 到 seq_rank_7 对照内核和通信。时延取独立 speed 轮。</p>"
     if "ncu" in ok:
         data = ncu_rows(folder / "ncu")
-        html += """<h3>Nsight Compute · Rank 0 内核样本</h3>
+        replay = folder / "ncu" / "replay.json"
+        if replay.is_file():
+            html += """<h3>Nsight Compute · 单卡独立线性算子</h3>
+            <p>取 modules 轮 Rank 0 记录的矩阵形状，用合成输入和权重、无偏置复测。下表是计划重放的形状，实际命中的内核见计数器。
+            未重放注意力、KV、通信或完整视频，不能据此推算八卡耗时或整体瓶颈。</p>"""
+            html += table(
+                read(replay)["shapes"],
+                [
+                    ("part", "模块"),
+                    ("mode", "精度"),
+                    ("m", "M"),
+                    ("n", "N"),
+                    ("k", "K"),
+                    ("calls", "原始调用次数"),
+                ],
+            )
+        else:
+            html += "<h3>Nsight Compute · 旧版八卡推理 Rank 0 内核样本</h3>"
+        html += """
         <p>Cube 取 Tensor 管线活动率，Vec 取可用 FMA、FP32、ALU 活动率最大值，访存取 DRAM、L1、L2 吞吐百分比最大值。三者不能相加。最高 ≥70% 且领先 ≥15 个百分点才标注候选方向。缺 Tensor、Vec 或 DRAM 时不推断。仅供定位，并非硬件直接测出的瓶颈。带宽按 DRAM 总字节除以内核时间计算。</p>"""
         html += table(
             data,
@@ -489,9 +572,19 @@ def sample_html(folder, p, s, timeline):
         points.extend([(e["t"], points[-1][1]), (e["t"], e["seconds"])])
     end = max(s["total"], s["smooth"] + s["duration"])
     points.append((end, s["duration"]))
-    demand = [(0, 0), (s["first"], 0), (s["first"] + s["duration"], s["duration"]), (end, s["duration"])]
+    demand = [
+        (0, 0),
+        (s["first"], 0),
+        (s["first"] + s["duration"], s["duration"]),
+        (end, s["duration"]),
+    ]
     html = "<h3>可播放内容与理想播放进度</h3><p>横轴为推理开始后的时间，纵轴为视频秒数。绿线低于橙线时，首批到达即开播将跟不上理想进度。</p>"
-    html += curves({"已交付的稳定内容": points, "首批起连续播放所需": demand}, end, s["duration"], "s")
+    html += curves(
+        {"已交付的稳定内容": points, "首批起连续播放所需": demand},
+        end,
+        s["duration"],
+        "s",
+    )
     html += table(
         timeline,
         [
@@ -571,6 +664,7 @@ article div{display:flex;gap:18px;margin:9px 0}article strong{display:block;font
 
 def render(root):
     meta = read(root / "latency.json")
+    active = meta.get("active_phases", meta["phases"])
     budget = meta["budget"]
     samples, statuses, sections, overview = [], [], [], []
     hardware = []
@@ -594,7 +688,10 @@ def render(root):
                             data = ncu_rows(path)
                             if not data:
                                 raise ValueError("没有可读的 NCU 计数器")
-                            hardware.extend(dict(case=name, rank=0, **row) for row in data)
+                            scope = (
+                                "single_gpu_synthetic" if (path / "replay.json").is_file() else "legacy_8gpu"
+                            )
+                            hardware.extend(dict(case=name, rank=0, scope=scope, **row) for row in data)
                         if not native.is_file() or not native.stat().st_size:
                             if phase == "ncu":
                                 ok.append(phase)  # legacy CSV-only pass remains readable
@@ -609,22 +706,38 @@ def render(root):
                         loads = [read(f)["total_seconds"] for f in path.glob("model_load.rank*.json")]
                         if len(loads) == 8:
                             s["load"] = max(loads)
-                        result = dict(s, name=name, trial=phase, verdict=verdict(s, budget, case["stream"]))
+                        result = dict(
+                            s,
+                            name=name,
+                            trial=phase,
+                            verdict=verdict(s, budget, case["stream"]),
+                        )
                         results.append((result, path, p, timeline))
                         samples.append(result)
                         write_csv(path / "delivery.csv", timeline)
                     ok.append(phase)
                     message = "ok"
-                except (ValueError, OSError, KeyError, IndexError, StopIteration) as exc:
+                except (
+                    ValueError,
+                    OSError,
+                    KeyError,
+                    IndexError,
+                    StopIteration,
+                ) as exc:
                     message = f"数据缺损 {exc}"
-            statuses.append(dict(name=name, phase=phase, state=message))
+            if phase not in active and not state:
+                message = "本次未安排"
+            statuses.append(dict(name=name, phase=phase, scheduled=phase in active, state=message))
         if results:
             middle = median(x[0]["total"] for x in results)
             s, path, p, timeline = min(results, key=lambda x: abs(x[0]["total"] - middle))
             count = sum(x[0]["verdict"] == "本样本满足生成侧目标" for x in results)
             overview.append(dict(s, passed=f"{count}/{len(results)}" if case["stream"] else "—"))
             html += f"<p>{p['height']}×{p['width']} · Seed {p['seed']} · 去噪 {p['steps']} 步 · 图表选 {s['trial']}。{s['verdict']}。</p>"
-            html += table([x[0] for x in results], [("trial", "样本"), ("verdict", "判断")] + FIELDS)
+            html += table(
+                [x[0] for x in results],
+                [("trial", "样本"), ("verdict", "判断")] + FIELDS,
+            )
             if s["rtf"] > 1:
                 html += f'<p class="warn">保持帧数不变，至少还需压缩 {s["total"] - s["duration"]:.3f} s 才能追平播放速度。</p>'
             if s["stall"] > 1e-6:
@@ -638,14 +751,18 @@ def render(root):
             html += f'<p class="warn">分析数据缺损 {fmt(exc)}</p>'
             statuses.append(dict(name=name, phase="report", state=str(exc)))
         sections.append(html + "</section>")
-    completed = sum(r["state"] == "ok" for r in statuses)
+    scheduled = [r for r in statuses if r.get("scheduled", True)]
+    completed = sum(r["state"] == "ok" for r in scheduled)
     html = (
         STYLE
         + f"""<header><small>BENCHSEQ　/　LATENCY</small><h1>视频交付与实时交互</h1>
-    <div>{completed} / {len(statuses)} 轮成功 · {"有预热" if meta["warmup"] else "无预热"} · 首批和每段预算 {budget:g} s</div></header>
+    <div>本次计划 {completed} / {len(scheduled)} 轮已完成 · {"有预热" if meta["warmup"] else "无预热"} · 首批和每段预算 {budget:g} s</div></header>
     <section><h2>生成侧可行性</h2><p>"""
     )
     html += "".join(f'<a href="#{c["name"]}">{c["name"]}</a>' for c in meta["cases"]) + "</p>"
+    if (root / "last_stop.json").exists():
+        stop = read(root / "last_stop.json")
+        html += f'<p class="warn">最近一次停止记录（历史） {fmt(stop["utc"])} · {fmt(stop["case"])} / {fmt(stop["phase"])} · {fmt(stop["error"])}</p>'
     html += '<div class="cards">'
     for row in overview:
         label = "流式" if row["name"].endswith("-stream") else "整片"
@@ -657,7 +774,12 @@ def render(root):
     html += (
         table(
             overview,
-            [("name", "Case / 模式"), ("verdict", "代表样本判断"), ("passed", "达标/成功测速")] + FIELDS,
+            [
+                ("name", "Case / 模式"),
+                ("verdict", "代表样本判断"),
+                ("passed", "达标/成功测速"),
+            ]
+            + FIELDS,
         )
         + "</details>"
     )
@@ -673,7 +795,15 @@ def render(root):
             html += f"<p><b>#{c['id']} 流式相对整片</b>　首批提前 {a['first'] - b['first']:.3f} s，连续开播提前 {a['smooth'] - b['smooth']:.3f} s，总耗时变化 {b['total'] - a['total']:+.3f} s，峰值显存变化 {b['peak'] - a['peak']:+.2f} GiB。提前量为负表示更晚。</p>"
     html += (
         "<details open><summary>轮次与失败信息</summary>"
-        + table(statuses, [("name", "配置"), ("phase", "轮次"), ("state", "状态 / 错误")])
+        + table(
+            statuses,
+            [
+                ("name", "配置"),
+                ("phase", "轮次"),
+                ("scheduled", "本次计划"),
+                ("state", "状态 / 错误"),
+            ],
+        )
         + "</details></section>"
     )
     html += "".join(sections) + "</body></html>"
@@ -685,4 +815,4 @@ def render(root):
     tmp.write_text(html, encoding="utf-8")
     tmp.replace(root / "index.html")
     print(root / "index.html", flush=True)
-    return completed == len(statuses)
+    return completed == len(scheduled)

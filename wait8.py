@@ -165,6 +165,14 @@ def main(argv=None):
     grid = any(os.path.basename(token) in GRIDS for token in cmd[:3])
     env = os.environ.copy()
     env.pop(POLICY, None)
+    # Let the latency supervisor own signals, Xid checks and retries. An outer
+    # subprocess.call could kill it on Ctrl+C before its workers were reaped.
+    if any(os.path.basename(token) == "benchlatency.py" for token in cmd[:3]):
+        if (args.memory, args.util, args.interval, args.idle) != (512, 5, 10, 60):
+            parser.error("BenchLatency uses its own idle thresholds. Use benchlatency.py --wait8")
+        if "--wait8" not in cmd:
+            cmd.append("--wait8")
+        os.execvpe(cmd[0], cmd, env)
     if grid and not args.once:
         env[POLICY] = json.dumps({k: getattr(args, k) for k in ("memory", "util", "idle", "interval")})
     while True:

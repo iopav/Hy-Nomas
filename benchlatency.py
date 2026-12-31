@@ -10,14 +10,25 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 import bench3
+from latency_guard import supervisor, run_process, event, stamp, SafetyStop
+from latency_ncu import select_shapes
 from bench2 import complete
 from benchseq import SequenceCase
 from benchmark_5090 import collect
-from seq_latency_report import read, write, render, playback, perf, ncu_rows, native_file
+from seq_latency_report import (
+    read,
+    write,
+    render,
+    playback,
+    perf,
+    ncu_rows,
+    native_file,
+)
 
 
 def plan(src, ids):
@@ -72,7 +83,11 @@ def monitor(folder, stop, interval):
             while not stop.is_set():
                 t = time.perf_counter()
                 data = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=" + fields,
+                        "--format=csv,noheader,nounits",
+                    ],
                     text=True,
                     timeout=8,
                     stderr=subprocess.STDOUT,
@@ -86,39 +101,19 @@ def monitor(folder, stop, interval):
         (folder / "gpu_error.txt").write_text(str(exc), encoding="utf-8")
 
 
-def launch(folder, cmd, env, interval, timeout):
+def launch(folder, cmd, env, interval, timeout, health):
     stop = threading.Event()
     sampler = threading.Thread(target=monitor, args=(folder, stop, interval), daemon=True)
     if interval:
         sampler.start()
     try:
-        with (folder / "run.log").open("w") as log:
-            write(folder / "launch.json", dict(start=time.perf_counter()))
-            proc = subprocess.Popen(
-                cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
-            )
-            try:
-                proc.wait(timeout=timeout or None)
-            except BaseException:
-                import signal
-
-                if os.name == "posix":
-                    import contextlib
-
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        time.sleep(1)
-                        os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-                proc.wait()
-                raise
-            if proc.returncode:
-                raise RuntimeError(f"Exit {proc.returncode}. See {folder}/run.log")
+        run_process(folder, cmd, env, timeout, health)
     finally:
         stop.set()
         if sampler.is_alive():
             sampler.join(10)
+    if sampler.is_alive() or (folder / "gpu_error.txt").exists():
+        raise SafetyStop(f"GPU monitoring failed in {folder}")
 
 
 def ncu_command(folder, opts):
@@ -129,23 +124,32 @@ def ncu_command(folder, opts):
     return [
         "ncu",
         "--target-processes",
-        "all",
+        "application-only",
         "--clock-control",
         "none",
         "--nvtx",
         "--nvtx-include",
         "seq_measure/",
-        "--kernel-id",
-        "::regex:" + opts.kernel + ":1",
+        "--kernel-name",
+        "regex:" + opts.kernel,
         "--launch-count",
         str(opts.launches),
         "--export",
         str(native_file(folder, "ncu")),
-        "--section",
-        "regex:^(SpeedOfLight.*|MemoryWorkloadAnalysis.*|ComputeWorkloadAnalysis|Occupancy|"
-        "LaunchStats|SchedulerStats|WarpStateStats|InstructionStats)$",
         "--metrics",
         metrics,
+        sys.executable,
+        "latency_ncu.py",
+        str(folder / "replay.json"),
+    ]
+
+
+def export_ncu(folder, health):
+    # Read the native file offline. Do not depend on simultaneous --export and CSV output.
+    cmd = [
+        "ncu",
+        "--import",
+        str(native_file(folder, "ncu")),
         "--csv",
         "--page",
         "raw",
@@ -154,105 +158,181 @@ def ncu_command(folder, opts):
         "--log-file",
         str(folder / "counters.csv"),
     ]
+    run_process(folder, cmd, os.environ.copy(), 120, health, export=True)
+    if not ncu_rows(folder):
+        raise SafetyStop("No usable NCU counters. Inspect counters.csv and run.log")
 
 
 def nsys_command(folder):
     return [
         "nsys",
         "profile",
-        "--trace=cuda,nvtx,osrt",
+        "--trace=cuda,nvtx",
         "--sample=none",
         "--cpuctxsw=none",
+        "--cuda-flush-interval=0",
         "--capture-range=nvtx",
         "--nvtx-capture=seq_capture",
         "--capture-range-end=stop",
+        "--wait=primary",
         "--output",
         str(native_file(folder, "nsys").with_suffix("")),
     ]
 
 
-def measure(case, phase, folder, args, opts, case_id, ref):
-    kind = phase.split("-")[0]
-    grid = "speed" if kind == "ncu" else kind
-    cmd = bench3.command(case, grid, folder, args)
-    # Use the same settings as a new BenchSeq run, not a previous launcher's environment.
-    devices = os.getenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")[:8]
-    if len(set(devices)) != 8 or any(not d.strip() or d == "-1" for d in devices):
-        raise ValueError("Need eight distinct visible GPUs")
-    overrides = dict(
-        NCCL_SOCKET_IFNAME=os.getenv("NCCL_SOCKET_IFNAME", "lo"),
-        NCCL_IB_DISABLE=os.getenv("NCCL_IB_DISABLE", "1"),
-        HY_AR_KV_INT8_STORAGE="0",
-        HY_DIT_COMPILE_PREPOST="0",
-        HY_KV_ARCHIVE_DEVICE="cpu",
-        HY_GRID_WARMUP=str(int(not args.no_warmup)),
-        CUDA_VISIBLE_DEVICES=",".join(devices),
-        HY_GRID_PASS=grid,
-        HY_SEQ_LATENCY="1",
-        HY_SEQ_NCU=str(int(kind == "ncu")),
+def same_record(folder, record):
+    """Allow an intact legacy CUDA timeline for exactly the same inference command."""
+    path = folder / "command.json"
+    if not path.exists():
+        return False
+    old = read(path)
+    if old == record:
+        return True
+    if folder.name != "nsys" or "--trace=cuda,nvtx,osrt" not in old.get("argv", []):
+        return False
+    old_cmd, new_cmd = old["argv"], record["argv"]
+    if "bash" not in old_cmd or "bash" not in new_cmd:
+        return False
+    old_env = dict(record["env"])
+    old_env.pop("HY_SEQ_TRACE_DIR", None)
+    return (
+        old_cmd[old_cmd.index("bash") :] == new_cmd[new_cmd.index("bash") :]
+        and old.get("env") == old_env
+        and old.get("signature") == record.get("signature")
     )
+
+
+def measure(case, phase, folder, args, opts, case_id, ref, health):
+    kind = phase.split("-")[0]
+    count = 1 if kind == "ncu" else 8
+    devices = [d.strip() for d in os.getenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")[:count]]
+    if len(set(devices)) != count or any(not d or d == "-1" for d in devices):
+        raise ValueError(f"Need {count} distinct visible GPU(s)")
+    timeout = opts.timeout
+    replay = None
     if kind == "ncu":
-        cmd = ncu_command(folder, opts) + cmd
-    elif kind == "nsys":
-        overrides["NSYS_NVTX_PROFILER_REGISTER_ONLY"] = "0"
-        cmd = nsys_command(folder) + cmd
+        timeout = opts.ncu_timeout
+        cmd = ncu_command(folder, opts)
+        overrides = dict(CUDA_VISIBLE_DEVICES=devices[0], HY_SEQ_NCU="0")
+        shapes = folder.parent / "modules" / "shapes.rank0.json"
+        if not opts.dry_run:
+            if not shapes.is_file() or not read(shapes.parent / "status.json").get("ok"):
+                raise SafetyStop(f"Run modules first. Missing successful shapes: {shapes}")
+            replay = dict(
+                backend=case.vae_format,
+                synthetic=True,
+                bias=False,
+                source_rank=0,
+                shapes=select_shapes(read(shapes), case.vae_format),
+            )
+    else:
+        cmd = bench3.command(case, kind, folder, args)
+        overrides = dict(
+            NCCL_SOCKET_IFNAME=os.getenv("NCCL_SOCKET_IFNAME", "lo"),
+            NCCL_IB_DISABLE=os.getenv("NCCL_IB_DISABLE", "1"),
+            HY_AR_KV_INT8_STORAGE="0",
+            HY_DIT_COMPILE_PREPOST="0",
+            HY_KV_ARCHIVE_DEVICE="cpu",
+            HY_GRID_WARMUP=str(int(not args.no_warmup)),
+            CUDA_VISIBLE_DEVICES=",".join(devices),
+            HY_GRID_PASS=kind,
+            HY_SEQ_LATENCY="1",
+            HY_SEQ_NCU="0",
+        )
+        if kind == "nsys":
+            timeout = opts.nsys_timeout
+            overrides["NSYS_NVTX_PROFILER_REGISTER_ONLY"] = "0"
+            overrides["HY_SEQ_TRACE_DIR"] = str((folder / "progress").resolve())
+            cmd = nsys_command(folder) + cmd
     if opts.dry_run:
-        print(folder, kind, "stream=", case.stream, "backend=", case.vae_format)
+        print(
+            folder,
+            kind,
+            "GPUs=",
+            overrides["CUDA_VISIBLE_DEVICES"],
+            "timeout=",
+            timeout,
+        )
         return
     record = dict(argv=cmd, env=overrides, signature=ref)
+    if replay:
+        record["replay"] = replay
     status = folder / "status.json"
-    if status.exists() and read(status)["ok"] and read(folder / "command.json") == record:
+    if status.exists() and read(status)["ok"] and same_record(folder, record):
         if kind in ("ncu", "nsys"):
             report = native_file(folder, kind)
             intact = report.is_file() and report.stat().st_size and (kind == "nsys" or ncu_rows(folder))
         else:
-            intact = complete(folder, grid, 8)
+            intact = complete(folder, kind, 8)
         if intact:
             print("SKIP", folder, flush=True)
-            return
+            return False
+    if kind in ("ncu", "nsys") and not shutil.which(kind):
+        raise SafetyStop(f"{kind} missing in PATH")
+    root = folder.parent.parent
+    print("CHECK", folder, flush=True)
+    event(root, "check", path=str(folder))
+    health.preflight(root, opts.wait8)
     if folder.exists():
         folder.rename(folder.with_name(folder.name + ".previous-" + str(time.time_ns())))
     folder.mkdir(parents=True)
+    if kind == "nsys":
+        (folder / "progress").mkdir()
     write(folder / "command.json", record)
+    if replay:
+        write(folder / "replay.json", replay)
     env = {**os.environ, **overrides}
-    for key in ("HY_PROFILE_DIR", "HY_INFER_SAVE_FINAL_LATENTS_PATH"):
+    for key in ("HY_PROFILE_DIR", "HY_INFER_SAVE_FINAL_LATENTS_PATH", "HY_SEQ_GATE_DIR"):
         env.pop(key, None)
-    print("RUN", folder, flush=True)
+    if replay:
+        for key in (
+            "WORLD_SIZE",
+            "RANK",
+            "LOCAL_RANK",
+            "LOCAL_WORLD_SIZE",
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "HY_GRID_PASS",
+            "HY_SEQ_LATENCY",
+        ):
+            env.pop(key, None)
     try:
-        if kind in ("ncu", "nsys") and not shutil.which(kind):
-            raise ValueError(f"{kind} missing in PATH")
-        if opts.wait8:
-            from wait8 import wait
-
-            wait(argparse.Namespace(memory=512, util=5, idle=60, interval=10, check=False))
-        launch(
-            folder,
-            cmd,
-            env,
-            opts.interval if kind == "speed" else 0,
-            opts.ncu_timeout if kind == "ncu" else opts.timeout,
-        )
-        p = perf(folder)
-        baseline = folder.parent.parent / f"case-{case_id}.signature.json"
-        expected = read(baseline) if baseline.exists() else ref
-        actual = signature(p)
-        if expected is not None and actual != expected:
-            raise ValueError(f"Input or schedule differs between latency passes for Case {case_id}")
+        if kind == "nsys":
+            # Every torchrun worker is on the same Linux node. Keep rendezvous
+            # off shared storage and never reuse markers from interrupted runs.
+            with tempfile.TemporaryDirectory(prefix="benchlatency-") as gate:
+                env["HY_SEQ_GATE_DIR"] = str(Path(gate).resolve())
+                launch(folder, cmd, env, 0, timeout, health)
+                if not (Path(gate) / "closed").exists():
+                    raise SafetyStop("NSYS target exited without completing the capture window")
+        else:
+            launch(folder, cmd, env, opts.interval if kind == "speed" else 0, timeout, health)
         if kind in ("ncu", "nsys"):
             report = native_file(folder, kind)
             if not report.is_file() or not report.stat().st_size:
                 raise ValueError(f"No native {report.name}. Inspect run.log")
-            if kind == "ncu" and not ncu_rows(folder):
-                raise ValueError("No usable NCU counters. Inspect counters.csv and run.log")
+        if replay:
+            export_ncu(folder, health)
         else:
-            collect(folder, grid, "seg_ar", case.sparse, 8)
+            p = perf(folder)
+            baseline = root / f"case-{case_id}.signature.json"
+            expected = read(baseline) if baseline.exists() else ref
+            actual = signature(p)
+            if expected is not None and actual != expected:
+                raise ValueError(f"Input or schedule differs between latency passes for Case {case_id}")
+            if kind != "nsys":
+                collect(folder, kind, "seg_ar", case.sparse, 8)
             if kind == "speed":
                 playback(p, case.stream)
                 if expected is None:
                     write(baseline, actual)
-        write(status, dict(ok=True))
-    except Exception as exc:
-        write(status, dict(ok=False, error=str(exc)))
+        health.postflight()
+        write(status, dict(ok=True, utc=stamp()))
+        return True
+    except BaseException as exc:
+        error = str(exc) or type(exc).__name__
+        write(status, dict(ok=False, error=error, utc=stamp()))
+        event(folder, "failed", error=error)
         raise
 
 
@@ -264,63 +344,105 @@ def main():
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--report", type=Path, help="regenerate HTML only")
     parser.add_argument(
-        "--mode", choices=["both", "offline", "stream"], default="offline",
+        "--check",
+        action="store_true",
+        help="Check Xid monitoring and 8-GPU idleness only",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["both", "offline", "stream"],
+        default="offline",
         help="Use BenchSeq's offline delivery by default. Choose both to also profile streaming.",
     )
     parser.add_argument("--repeat", type=int, default=1, help="speed samples per mode")
     parser.add_argument("--speed-only", action="store_true")
     parser.add_argument("--interval", type=float, default=0.25, help="GPU sampling seconds")
     parser.add_argument("--budget", type=float, default=1.0, help="startup and segment budget (seconds)")
-    parser.add_argument("--ncu", action="store_true")
-    parser.add_argument("--nsys", action="store_true", help="record an eight-rank Systems timeline")
-    parser.add_argument("--nsight", action="store_true", help="run both --ncu and --nsys as separate passes")
+    parser.add_argument("--nsight", action="store_true", help="Run all five phases in one command")
+    parser.add_argument("--nsys", action="store_true", help="Include eight-rank CUDA and NVTX capture")
+    parser.add_argument("--ncu", action="store_true", help="Include automatic single-GPU shape replay")
+    parser.add_argument("--skip-nsight", action="store_true", help="Omit both Nsight phases for this run")
     parser.add_argument("--wait8", action="store_true", help="wait for idle GPUs before each pass")
     parser.add_argument(
         "--kernel",
-        default="_gemm128|_quantize128|_vae_fp8_|flex_attention|flex_attn|vectorized_elementwise_kernel|bf16.*gemm",
+        default=None,
+        help="NCU kernel name regex for local replay",
     )
-    parser.add_argument("--launches", type=int, default=12)
-    parser.add_argument("--timeout", type=int, default=0)
-    parser.add_argument("--ncu-timeout", type=int, default=1800)
+    parser.add_argument("--launches", type=int)
+    parser.add_argument("--timeout", type=int)
+    parser.add_argument("--nsys-timeout", type=int)
+    parser.add_argument("--ncu-timeout", type=int)
     parser.add_argument("--dry-run", action="store_true")
     opts = parser.parse_args()
-    if opts.nsight:
-        opts.ncu = opts.nsys = True
-    del opts.nsight
-    if opts.report:
-        render(opts.report)
+    if opts.check:
+        with supervisor() as health:
+            health.preflight(None, False)
+            health.pause(1.2)
+            print("Eight GPUs idle at check time. No workload launched.")
         return 0
+    if opts.report:
+        return 0 if render(opts.report) else 1
+    requested = opts.nsight or opts.ncu or opts.nsys
+    if requested and (opts.skip_nsight or opts.speed_only):
+        parser.error("Do not combine profiling with --skip-nsight or --speed-only")
     if opts.resume:
         root = opts.resume
         saved = read(root / "latency.json")
         if opts.from_run or opts.cases or opts.output:
             parser.error("--resume restores inputs and IDs")
-        for key, val in saved["options"].items():
-            if key in ("ncu", "nsys"):
-                setattr(opts, key, getattr(opts, key) or val)
-                continue
-            if key not in ("dry_run", "output", "resume", "report"):
-                setattr(opts, key, val)
+        prior = saved["options"]
+        if prior.get("output") and Path(prior["output"]).resolve() == root.resolve():
+            root = Path(prior["output"])
+        for key in ("from_run", "cases", "mode", "repeat", "interval", "budget"):
+            setattr(opts, key, prior[key])
+        opts.wait8 = opts.wait8 or prior["wait8"]
         opts.from_run = Path(opts.from_run)
     else:
+        prior = {}
         root = opts.output or Path("output") / datetime.now().strftime("latency_%Y%m%d_%H%M%S")
+    plan_speed_only = bool(prior.get("speed_only", opts.speed_only)) and not requested
+    opts.speed_only = opts.speed_only or plan_speed_only
+    opts.nsys = opts.nsight or opts.nsys or prior.get("nsys", False)
+    opts.ncu = opts.nsight or opts.ncu or prior.get("ncu", False)
+    for key, default in dict(
+        timeout=1800,
+        nsys_timeout=900,
+        ncu_timeout=600,
+        launches=12,
+        kernel="_gemm128|_quantize128|_vae_fp8_|gemm|Gemm|vectorized_elementwise_kernel",
+    ).items():
+        if getattr(opts, key) is None:
+            setattr(
+                opts,
+                key,
+                (prior.get(key) if prior.get("safe_schedule") else None) or default,
+            )
     if (
         not opts.from_run
         or not opts.cases
-        or min(opts.repeat, opts.launches, opts.ncu_timeout, opts.interval, opts.budget) <= 0
-        or opts.timeout < 0
+        or min(
+            opts.repeat,
+            opts.launches,
+            opts.ncu_timeout,
+            opts.nsys_timeout,
+            opts.timeout,
+            opts.interval,
+            opts.budget,
+        )
+        <= 0
     ):
-        parser.error("Use --from-run DIR --cases A B. Counts, sampling and budget must be positive.")
+        parser.error("Use --from-run DIR --cases A B. Counts and timeouts must be positive.")
     src = opts.from_run.resolve()
     args, selected = plan(src, opts.cases)
     modes = ["offline", "stream"] if opts.mode == "both" else [opts.mode]
     phases = [f"speed-{i + 1}" for i in range(opts.repeat)]
     if not opts.speed_only:
-        phases += ["modules", "operators"]
-    if opts.nsys:
-        phases.append("nsys")
-    if opts.ncu:
-        phases.append("ncu")
+        phases.extend(("modules", "operators"))
+        if opts.nsys and not opts.skip_nsight:
+            phases.append("nsys")
+        if opts.ncu and not opts.skip_nsight:
+            phases.append("ncu")
+    print("Scheduled:", ", ".join(phases), flush=True)
     jobs, metadata = [], []
     # Only legacy latency manifests carried the original speed signature.
     previous = {c["id"]: c.get("ref") for c in saved["cases"]} if opts.resume else {}
@@ -349,55 +471,86 @@ def main():
                 )
             )
             jobs.append((case, name, i, ref))
+    # One-shot exclusions do not discard prior results or the saved full plan.
+    display = list(dict.fromkeys((saved["phases"] if opts.resume else []) + phases))
     manifest = dict(
         cases=metadata,
-        phases=phases,
+        phases=display,
+        active_phases=phases,
         budget=opts.budget,
         warmup=not args.no_warmup,
         config_hash=hashlib.sha256((src / "benchseq.json").read_bytes()).hexdigest(),
-        options={**vars(opts), "from_run": str(src), "output": str(root), "resume": None},
+        options={
+            **vars(opts),
+            "from_run": str(src),
+            "output": str(root),
+            "resume": None,
+            "safe_schedule": True,
+            "speed_only": plan_speed_only,
+        },
     )
-    if opts.resume:
-        # Permit adding profiling passes, without changing previously selected inputs.
-        saved["options"].update(nsys=opts.nsys, ncu=opts.ncu)
-        saved["phases"] = phases
-        if manifest != saved:
-            raise ValueError("Source manifest or signatures changed, use a new directory")
+    if opts.resume and any(manifest[k] != saved[k] for k in ("config_hash", "cases", "warmup", "budget")):
+        raise ValueError("Source manifest or signatures changed, use a new directory")
     if not opts.resume and not opts.dry_run:
         root.mkdir(parents=True, exist_ok=False)
         write(root / "latency.json", manifest)
-    # Prevent concurrent resume jobs from moving another launcher's active output.
-    if not opts.dry_run and os.name == "posix":
-        import fcntl
+    if opts.dry_run:
+        return run_jobs(jobs, phases, root, args, opts, None)
+    if not sys.platform.startswith("linux"):
+        parser.error("Live profiling requires Linux")
+    import fcntl
 
-        with (root / ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if opts.resume:
-                write(root / "latency.json", manifest)
-            return run_jobs(jobs, phases, root, args, opts)
-    if opts.resume and not opts.dry_run:
-        write(root / "latency.json", manifest)
-    return run_jobs(jobs, phases, root, args, opts)
+    with (root / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if opts.resume:
+            write(root / "latency.json", manifest)
+        with supervisor() as health:
+            return run_jobs(jobs, phases, root, args, opts, health)
 
 
-def run_jobs(jobs, phases, root, args, opts):
-    succeeded = set()
+def run_jobs(jobs, phases, root, args, opts, health):
+    report_ok = None
     for phase in phases:
         for case, name, case_id, ref in jobs:
-            if name not in succeeded and not phase.startswith("speed"):
-                continue
             try:
-                measure(case, phase, root / name / phase, args, opts, case_id, ref)
-                if phase.startswith("speed"):
-                    succeeded.add(name)
-            except Exception as exc:
-                print(f"{name}/{phase}: {exc}", file=sys.stderr)
+                if health:
+                    health.check()
+                if not opts.dry_run and not phase.startswith("speed"):
+                    if not any(
+                        (f / "status.json").exists()
+                        and read(f / "status.json").get("ok")
+                        and complete(f, "speed", 8)
+                        for f in (root / name).glob("speed-*")
+                        if f.name[6:].isdigit()
+                    ):
+                        raise SafetyStop("Finish the normal speed run before profiling")
+                ran = measure(case, phase, root / name / phase, args, opts, case_id, ref, health)
+                if ran:
+                    print("REPORT", root, flush=True)
+                    report_ok = render(root)
+                    health.check()
+            except (Exception, KeyboardInterrupt) as exc:
                 if opts.dry_run:
                     raise
-            if not opts.dry_run:
+                error = str(exc) or type(exc).__name__
+                print(f"STOP {name}/{phase}: {error}", file=sys.stderr, flush=True)
+                event(root, "stop", case=name, phase=phase, error=error)
+                write(
+                    root / "last_stop.json",
+                    dict(utc=stamp(), case=name, phase=phase, error=error),
+                )
                 render(root)
-    return 0 if opts.dry_run or render(root) else 1
+                return 1
+    if opts.dry_run:
+        return 0
+    if report_ok is None:
+        print("REPORT", root, flush=True)
+        report_ok = render(root)
+    return 0 if report_ok else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (SafetyStop, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"STOP: {exc}")
